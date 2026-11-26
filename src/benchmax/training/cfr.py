@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 from typing import Protocol
 
 import numpy as np
@@ -10,6 +11,8 @@ import numpy as np
 from benchmax.core import Game
 from benchmax.policy import PolicyProfile
 from benchmax.training._tree import _InformationSet, _SequenceTree
+from benchmax.training.algorithm import Algorithm
+from benchmax.training.execution import execute_training
 from benchmax.types import Action, Observation, Player
 
 
@@ -191,24 +194,43 @@ class _RegretMinimizer:
         self.average += self.average_step**2 * realization
 
 
-@dataclass(frozen=True, slots=True)
-class CFRTrainingFunction:
-    """Configured callable for BenchMAX's native CFR implementation."""
+def _load_cfr(*, iterations=1000, plus=False, verbose=True, device="auto", total_frames=None):
+    if device not in {"auto", "cpu"}:
+        raise ValueError("CFR runs on CPU; device must be auto or cpu")
 
-    iterations: int = 1000
-    plus: bool = False
-    verbose: bool = True
+    if total_frames is not None:
+        raise ValueError("CFR uses iterations, not total_frames; set iterations or steps")
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.iterations, int) or isinstance(self.iterations, bool) or self.iterations <= 0:
-            raise ValueError("iterations must be a positive integer")
+    if type(iterations) is not int or iterations <= 0:
+        raise ValueError("iterations must be a positive integer")
 
-        if not isinstance(self.plus, bool):
-            raise TypeError("plus must be a bool")
+    if not isinstance(plus, bool):
+        raise TypeError("plus must be a bool")
 
-    def __call__(self, game: Game, *, seed: int) -> PolicyProfile:
-        del seed
-        return train_cfr(game, self.iterations, plus=self.plus)
+    return partial(_CFRAlgorithm, iterations=iterations, plus=plus)
+
+
+# Preserve the target recorded in existing training specifications and policy artifacts.
+CFRTrainingFunction = _load_cfr
+
+class _CFRAlgorithm(Algorithm):
+    def __init__(self, game: Game, *, seed: int, iterations: int, plus: bool = False) -> None:
+        super().__init__(game, seed=seed)
+        self.steps, self.completed = iterations, 0
+        factory = getattr(getattr(game, "evaluator", None), "payoff_operator", None)
+        self.operator: _PayoffOperator = (factory(game) if factory is not None else None) or _SequenceForm(game)
+        self.minimizers = tuple(_RegretMinimizer(treeplex, plus) for treeplex in self.operator.treeplexes)
+        self.strategies = tuple(m.strategy for m in self.minimizers)
+        self.realizations = tuple(m.realization for m in self.minimizers)
+
+    def __call__(self) -> None:
+        player = self.completed % len(self.minimizers)
+        gradient = self.operator.gradient(self.strategies, self.realizations, player)
+        self.minimizers[player].update(gradient)
+        self.completed += 1
+
+    def policy_snapshot(self) -> PolicyProfile:
+        return self.operator.policy(tuple(m.average for m in self.minimizers))
 
 
 def _policy(treeplexes: tuple[_Treeplex, ...], averages: tuple[np.ndarray, ...]) -> PolicyProfile:
@@ -226,21 +248,5 @@ def _policy(treeplexes: tuple[_Treeplex, ...], averages: tuple[np.ndarray, ...])
 
 
 def train_cfr(game: Game, iterations: int, *, plus: bool = False) -> PolicyProfile:
-    """Train an average tabular strategy with CFR or CFR+."""
-
-    factory = getattr(getattr(game, "evaluator", None), "payoff_operator", None)
-    operator: _PayoffOperator = (
-        factory(game) if factory is not None else None
-    ) or _SequenceForm(game)
-    minimizers = tuple(
-        _RegretMinimizer(treeplex, plus) for treeplex in operator.treeplexes
-    )
-    strategies = tuple(minimizer.strategy for minimizer in minimizers)
-    realizations = tuple(minimizer.realization for minimizer in minimizers)
-
-    for iteration in range(iterations):
-        player = iteration % len(minimizers)
-        gradient = operator.gradient(strategies, realizations, player)
-        minimizers[player].update(gradient)
-
-    return operator.policy(tuple(minimizer.average for minimizer in minimizers))
+    """Train an average tabular strategy through the shared update loop."""
+    return execute_training(game, _load_cfr(iterations=iterations, plus=plus), seed=0)

@@ -29,19 +29,49 @@ def test_information_state_does_not_expose_opponents_card() -> None:
 
 
 @pytest.mark.parametrize(
-    "name,params",
-    [("kuhn_poker", {}), ("leduc_poker", {}), ("connect_four", {"rows": 2, "columns": 3, "x_in_row": 3})],
+    "name,params,deterministic",
+    [("kuhn_poker", {}, False), ("kuhn_poker", {"players": 3}, False), ("sheriff", {"num_rounds": 2}, False),
+     ("leduc_poker", {}, False), ("leduc_poker", {}, True),
+     ("connect_four", {"rows": 2, "columns": 3, "x_in_row": 3}, False)],
 )
-def test_exact_evaluation_matches_openspiel(name, params) -> None:
+def test_exact_evaluation_matches_openspiel(name, params, deterministic) -> None:
     game = load_game(f"openspiel.{name}", params=params, evaluator="nash_conv")
-    result = game.evaluate(PolicyProfile.from_scalar_callable(_uniform_policy))
-    reference = spiel_policy.UniformRandomPolicy(game.spiel_game)
+    if deterministic:
+        def first_action(player, observation, legal_actions):
+            return {action: float(action == legal_actions[0]) for action in legal_actions}
+        policy, reference_type = first_action, spiel_policy.FirstActionPolicy
+    else:
+        policy, reference_type = _uniform_policy, spiel_policy.UniformRandomPolicy
+    result = game.evaluate(PolicyProfile.from_scalar_callable(policy))
+    reference = reference_type(game.spiel_game)
     expected = exploitability.nash_conv(game.spiel_game, reference, return_only_nash_conv=False, use_cpp_br=False)
-    returns = expected_game_score.policy_value(game.spiel_game.new_initial_state(), [reference, reference])
+    returns = expected_game_score.policy_value(game.spiel_game.new_initial_state(), [reference] * len(game.players))
 
     assert result["nash_conv"] == pytest.approx(expected.nash_conv)
     assert result["player_improvements"] == pytest.approx(dict(enumerate(expected.player_improvements)))
     assert result["expected_returns"] == pytest.approx(dict(enumerate(returns)))
+    assert result["nash_gap"] == pytest.approx(max(expected.player_improvements))
+    if len(game.players) == 2 and game.spiel_game.get_type().utility == pyspiel.GameType.Utility.ZERO_SUM:
+        assert result["exploitability"] == pytest.approx(expected.nash_conv / 2)
+    else:
+        assert "exploitability" not in result
+
+
+def test_multiplayer_exact_evaluation_preserves_saved_policy_and_submitted_results(tmp_path):
+    from benchmax.execution import LocalTarget
+    from benchmax.integrations.openspiel.evaluation import _collect_reachable_queries
+
+    game = load_game("kuhn_poker", params={"players": 3})
+    uniform = PolicyProfile.from_scalar_callable(_uniform_policy)
+    queries = _collect_reachable_queries(game)
+    table = {(p, obs, legal): _uniform_policy(p, obs, legal)
+             for p, entries in queries.items() for obs, legal in entries}
+    reference = PolicyProfile.from_table(table).save(tmp_path / "policy", game=game)
+    direct = game.evaluate(uniform)
+    assert direct["nash_conv"] == pytest.approx(2.0625)
+    assert game.evaluate(reference) == direct
+    target = LocalTarget(runs=str(tmp_path / "runs"))
+    assert game.evaluate(reference, submit=True).run(target).result(timeout=30) == direct
 
 
 def test_adapter_encodes_the_acting_players_observation() -> None:
@@ -160,3 +190,20 @@ def test_adapter_validates_policy_profile_distribution() -> None:
 
     with pytest.raises(ValueError, match="omitted legal actions"):
         adapter.action_probabilities(state)
+
+
+def test_exact_metrics_share_one_on_policy_return_traversal(monkeypatch):
+    roots = []
+    for module, name in [(expected_game_score, 'policy_value'), (exploitability, '_state_values')]:
+        original = getattr(module, name)
+
+        def counted(state, *args, _original=original, **kwargs):
+            if not state.history():
+                roots.append(state)
+            return _original(state, *args, **kwargs)
+
+        monkeypatch.setattr(module, name, counted)
+    game = load_game('kuhn_poker')
+    result = game.evaluate(PolicyProfile.from_scalar_callable(_uniform_policy))
+    assert len(roots) == 1
+    assert {'expected_returns', 'player_improvements', 'nash_gap', 'nash_conv', 'exploitability'} <= result.keys()

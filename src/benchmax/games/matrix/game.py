@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Self
 
 import numpy as np
@@ -94,10 +94,10 @@ class MatrixGame(Game):
         self.__dict__.update(state)
         self._rewards = {player: _immutable_tensor(tensor) for player, tensor in self._rewards.items()}
 
-    def new_env(self) -> GameInstance:
-        """Create an independent one-step environment."""
+    def new_env(self, batch_size: int = 1) -> GameInstance:
+        """Create a vectorized one-step environment."""
 
-        return _MatrixGameInstance(self)
+        return _MatrixGameInstance(self, batch_size)
 
     def new_tree(self) -> GameTreeNode:
         """Return the root simultaneous decision."""
@@ -144,53 +144,83 @@ class TwoPlayerZeroSumMatrixGame(MatrixGame):
 
 
 class _MatrixGameInstance(GameInstance):
-    """Mutable episode state for one matrix-game play."""
+    """Vectorized mutable state for independent matrix-game plays."""
 
     game: MatrixGame
 
-    def __init__(self, game: MatrixGame) -> None:
-        super().__init__(game)
-        self._started = False
-        self._actions: dict[Player, Action] | None = None
+    def __init__(self, game: MatrixGame, batch_size: int) -> None:
+        super().__init__(game, batch_size)
+        self._started = np.zeros(batch_size, dtype=bool)
+        self._selected_indices = np.full((batch_size, len(game.players)), -1, dtype=int)
 
-    def reset(self, seed: int | None = None) -> TimeStep:
+    def reset(
+        self, seed: int | Sequence[int] | np.ndarray | None = None, *, mask: np.ndarray | None = None
+    ) -> TimeStep:
         del seed
-        self._started = True
-        self._actions = None
-        return TimeStep(
-            observations={player: (0.0,) for player in self.game.players},
-            rewards={player: 0.0 for player in self.game.players}, players_to_act=self.game.players,
-            legal_actions=dict(self.game.action_spaces), terminated=False, truncated=False, info={}
-        )
+        rows = self._row_mask(mask)
+        self._started[rows] = True
+        self._selected_indices[rows] = -1
+        return self._time_step(self._zero_rewards())
 
-    def state(self) -> Observation:
-        if not self._started:
+    def state(self) -> np.ndarray:
+        if not self._started.all():
             raise RuntimeError("reset must be called before state")
 
-        if self._actions is None:
-            return (1.0, *(0.0 for _ in range(self.game.state_space[0] - 1)))
+        states = np.zeros((self.batch_size, self.game.state_space[0]), dtype=float)
+        undecided = self._selected_indices[:, 0] < 0
+        states[undecided, 0] = 1.0
+        decided = np.flatnonzero(~undecided)
+        offset = 1
 
-        encoded = [0.0]
+        for position, player in enumerate(self.game.players):
+            states[decided, offset + self._selected_indices[decided, position]] = 1.0
+            offset += len(self.game.action_spaces[player])
 
-        for player in self.game.players:
-            selected = self.game._action_indices[player][self._actions[player]]
-            encoded.extend(float(index == selected) for index in range(len(self.game.action_spaces[player])))
+        return states
 
-        return tuple(encoded)
-
-    def step(self, actions: Mapping[Player, Action]) -> TimeStep:
-        if not self._started:
+    def step(self, actions: Mapping[Player, np.ndarray], *, mask: np.ndarray | None = None) -> TimeStep:
+        rows = self._row_mask(mask)
+        if np.any(rows & ~self._started):
             raise RuntimeError("reset must be called before step")
 
-        if self._actions is not None:
+        if np.any(rows & (self._selected_indices[:, 0] >= 0)):
             raise RuntimeError("the episode has terminated")
 
-        indices = self.game._joint_action_indices(actions)
-        self._actions = dict(actions)
+        normalized = self._action_batches(actions)
+        selected = np.flatnonzero(rows)
+        joint_indices = []
+
+        for player in self.game.players:
+            try:
+                indices = np.array(
+                    [self.game._action_indices[player][action] for action in normalized[player][selected]], dtype=int
+                )
+            except KeyError:
+                raise ValueError(f"actions contain an illegal action for player {player}") from None
+
+            joint_indices.append(indices)
+
+        self._selected_indices[selected] = np.stack(joint_indices, axis=1)
+        rewards = self._zero_rewards()
+        joint = tuple(joint_indices)
+
+        for player in self.game.players:
+            rewards[player][selected] = self.game._rewards[player][joint]
+
+        return self._time_step(rewards)
+
+    def _time_step(self, rewards: Rewards) -> TimeStep:
+        terminated = self._selected_indices[:, 0] >= 0
+        active = self._started & ~terminated
+        players, actions = self._simultaneous_masks(active)
         return TimeStep(
-            observations={},
-            rewards={player: float(self.game.rewards[player][indices]) for player in self.game.players},
-            players_to_act=(), legal_actions={}, terminated=True, truncated=False, info={}
+            observations={player: np.zeros((self.batch_size, 1), dtype=float) for player in self.game.players},
+            rewards=rewards,
+            players_to_act=players,
+            legal_action_masks=actions,
+            terminated=terminated,
+            truncated=np.zeros(self.batch_size, dtype=bool),
+            info={},
         )
 
 
@@ -202,7 +232,7 @@ class _MatrixGameTreeNode(GameTreeNode):
         self._game = game
         self._actions = dict(actions) if actions is not None else None
 
-    def returns(self) -> Rewards | None:
+    def returns(self) -> dict[Player, float] | None:
         if self._actions is None:
             return None
 

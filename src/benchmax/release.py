@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import platform
+import subprocess
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
+from importlib.metadata import PackageNotFoundError, metadata, requires, version
 from pathlib import Path
 from typing import Any
+
+from packaging.requirements import Requirement
 
 from benchmax.utils.hashing import _digest_bytes
 from benchmax.utils.json import canonical_json
@@ -25,8 +30,6 @@ class LibraryRelease:
 
     @classmethod
     def installed(cls) -> LibraryRelease:
-        from importlib.metadata import version
-
         return cls("benchmax", version("benchmax"))
 
     @classmethod
@@ -54,18 +57,13 @@ class LibraryRelease:
 
 def capture_producer() -> dict[str, Any]:
     """Capture the executing environment before execution, retaining unknown source identity."""
-    import platform
-    import subprocess
-    from importlib.metadata import PackageNotFoundError, requires, version
-
-    from packaging.requirements import Requirement
-
     release = LibraryRelease.installed()
     packages = {release.name: release.version}
+    extras = ("", *metadata(release.name).get_all("Provides-Extra", []))
     for value in requires(release.name) or []:
         requirement = Requirement(value)
         if requirement.marker is not None and not any(
-            requirement.marker.evaluate({"extra": extra}) for extra in ("", "training")
+            requirement.marker.evaluate({"extra": extra}) for extra in extras
         ):
             continue
         name = requirement.name

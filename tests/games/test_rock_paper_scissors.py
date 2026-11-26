@@ -1,5 +1,4 @@
 from collections.abc import Sequence
-from dataclasses import FrozenInstanceError
 
 import numpy as np
 import pytest
@@ -14,35 +13,41 @@ def _rps() -> TwoPlayerZeroSumMatrixGame:
     return game
 
 
-@pytest.mark.parametrize(
-    ("first", "second", "payoff"), [(0, 0, 0.0), (1, 2, -1.0), (2, 1, 1.0)], ids=["draw", "loss", "win"]
-)
-def test_actions_produce_terminal_payoffs(first: int, second: int, payoff: float) -> None:
-    env = _rps().new_env()
-    env.reset()
-    time_step = env.step({0: first, 1: second})
-    assert time_step.observations == {}
-    assert time_step.rewards == {0: payoff, 1: -payoff}
-    assert time_step.players_to_act == ()
-    assert time_step.legal_actions == {}
-    assert time_step.terminated is True
-    assert time_step.truncated is False
-    assert time_step.info == {}
+def test_all_joint_actions() -> None:
+    env = _rps().new_env(batch_size=9)
+    initial = env.reset()
+
+    for player in (0, 1):
+        np.testing.assert_array_equal(initial.observations[player], np.zeros((9, 1)))
+        np.testing.assert_array_equal(initial.rewards[player], np.zeros(9))
+        assert initial.players_to_act[player].all()
+        assert initial.legal_action_masks[player].all()
+
+    assert not initial.terminated.any()
+    assert not initial.truncated.any()
+    assert initial.info == {}
+
+    result = env.step({0: np.repeat(np.arange(3), 3), 1: np.tile(np.arange(3), 3)})
+    payoffs = np.array([0, -1, 1, 1, 0, -1, -1, 1, 0])
+    np.testing.assert_array_equal(result.rewards[0], payoffs)
+    np.testing.assert_array_equal(result.rewards[1], -payoffs)
+    assert all(not active.any() for active in result.players_to_act.values())
+    assert result.terminated.all()
+    assert not result.truncated.any()
+    assert result.info == {}
 
 
-def test_reset_exposes_one_simultaneous_decision() -> None:
-    time_step = _rps().new_env().reset()
+def test_vectorized_rows_step_and_reset_independently() -> None:
+    env = _rps().new_env(batch_size=3)
+    time_step = env.reset()
+    assert time_step.batch_size == 3
 
-    assert time_step.observations == {0: (0.0,), 1: (0.0,)}
-    assert time_step.rewards == {0: 0.0, 1: 0.0}
-    assert time_step.players_to_act == (0, 1)
-    assert time_step.legal_actions == {0: (0, 1, 2), 1: (0, 1, 2)}
-    assert time_step.terminated is False
-    assert time_step.truncated is False
-    assert time_step.info == {}
+    time_step = env.step({0: np.array([0, 1, 2]), 1: np.array([2, 1, 0])}, mask=np.array([True, False, True]))
+    np.testing.assert_array_equal(time_step.terminated, [True, False, True])
+    np.testing.assert_array_equal(time_step.rewards[0], [1.0, 0.0, -1.0])
 
-    with pytest.raises(FrozenInstanceError):
-        time_step.terminated = True
+    time_step = env.reset(mask=np.array([True, False, False]))
+    np.testing.assert_array_equal(time_step.terminated, [False, False, True])
 
 
 def test_uniform_policy_profile_has_zero_exploitability() -> None:
@@ -50,8 +55,7 @@ def test_uniform_policy_profile_has_zero_exploitability() -> None:
         del player, observation
         return {action: 1.0 / len(legal_actions) for action in legal_actions}
 
-    game = _rps()
-    results = game.evaluate(PolicyProfile.from_scalar_callable(uniform))
+    results = _rps().evaluate(PolicyProfile.from_scalar_callable(uniform))
 
     assert results["player_improvements"] == pytest.approx({0: 0.0, 1: 0.0})
     assert results["nash_conv"] == pytest.approx(0.0)
@@ -63,8 +67,7 @@ def test_deterministic_policy_profile_is_exploitable() -> None:
         del player, observation
         return {action: float(action == 0) for action in legal_actions}
 
-    game = _rps()
-    results = game.evaluate(PolicyProfile.from_scalar_callable(always_rock))
+    results = _rps().evaluate(PolicyProfile.from_scalar_callable(always_rock))
 
     assert results["player_improvements"] == pytest.approx({0: 1.0, 1: 1.0})
     assert results["nash_conv"] == pytest.approx(2.0)
@@ -89,9 +92,7 @@ def test_equivalent_scalar_and_batched_profiles_produce_identical_results() -> N
 
     game = _rps()
 
-    assert game.evaluate(batched) == game.evaluate(
-        PolicyProfile.from_scalar_callable(scalar)
-    )
+    assert game.evaluate(batched) == game.evaluate(PolicyProfile.from_scalar_callable(scalar))
 
 
 def test_batched_policy_profile_probabilities_are_validated() -> None:

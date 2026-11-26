@@ -30,9 +30,9 @@ class ExpASpielEvaluator:
 
         self._traverser_name = traverser
         self._traverser: Any | None = None
-        self._traverser_contract: dict[str, Any] | None = None
+        self._cached_traverser_metadata: dict[str, Any] | None = None
 
-    def _validate_game(self, game: Game) -> None:
+    def _validate_game(self, game: Game, *, metadata: dict[str, Any] | None = None) -> None:
         """Check the game against semantics declared by the native traverser."""
 
         if not isinstance(game, OpenSpielGame):
@@ -42,8 +42,9 @@ class ExpASpielEvaluator:
             )
         require_undiscounted(game, "exp_a_spiel")
 
-        contract = self._contract()
-        compatible_game = contract["compatible_game"]
+        if metadata is None:
+            metadata = self._traverser_metadata()
+        compatible_game = metadata["compatible_game"]
         expected_name = compatible_game["spiel_name"]
         if expected_name is None:
             reason = compatible_game.get("reason", "no compatible OpenSpiel game")
@@ -73,7 +74,7 @@ class ExpASpielEvaluator:
             )
             raise IncompatibleEvaluatorError(f"{self._traverser_name} is not compatible with {game.name!r}: {details}")
 
-        expected_actions = tuple(range(contract["num_actions"]))
+        expected_actions = tuple(range(metadata["num_actions"]))
         if game.players != (0, 1) or any(game.action_spaces[player] != expected_actions for player in game.players):
             raise IncompatibleEvaluatorError(
                 "exp-a-spiel traversers currently require players (0, 1) "
@@ -81,7 +82,7 @@ class ExpASpielEvaluator:
                 f"players={game.players!r} and action spaces={game.action_spaces!r}"
             )
 
-        information_state_size = contract["information_state_size"]
+        information_state_size = metadata["information_state_size"]
         expected_observation_space = (information_state_size,)
         if any(game.observation_spaces[player] != expected_observation_space for player in game.players):
             raise IncompatibleEvaluatorError(
@@ -124,15 +125,15 @@ class ExpASpielEvaluator:
         return _ExpASpielPayoffOperator(game, self._get_traverser())
 
     def _supports(self, game: Game) -> bool:
-        expected = _traverser_type(self._traverser_name).compatible_game
-        spiel_game = getattr(game, "spiel_game", None)
-        return bool(
-            isinstance(expected, dict)
-            and expected.get("spiel_name") is not None
-            and getattr(game, "spiel_name", None) == expected["spiel_name"]
-            and spiel_game is not None
-            and spiel_game.get_parameters() == expected["parameters"]
-        )
+        traverser = _traverser_type(self._traverser_name)
+        metadata = {name: getattr(traverser, name) for name in (
+            "compatible_game", "num_actions", "information_state_size",
+        )}
+        try:
+            self._validate_game(game, metadata=metadata)
+        except IncompatibleEvaluatorError:
+            return False
+        return True
 
     def _get_traverser(self) -> Any:
         """Import the native binding for direct CFR and construct its traverser.
@@ -146,29 +147,23 @@ class ExpASpielEvaluator:
 
         return self._traverser
 
-    def _contract(self) -> dict[str, Any]:
+    def _traverser_metadata(self) -> dict[str, Any]:
         """Load registered class metadata without constructing the traverser."""
 
-        if self._traverser_contract is None:
-            contract = describe_traverser_kernel(self._traverser_name)
-            error = contract.get("error")
+        metadata = getattr(self, "_cached_traverser_metadata", None)
+        if metadata is None:
+            metadata = describe_traverser_kernel(self._traverser_name)
+            error = metadata.get("error")
             if isinstance(error, str):
                 raise IncompatibleEvaluatorError(error)
-            compatible_game = contract.get("compatible_game")
-            information_state_size = contract.get("information_state_size")
-            num_actions = contract.get("num_actions")
             if (
-                not isinstance(compatible_game, dict)
-                or not isinstance(information_state_size, int)
-                or not isinstance(num_actions, int)
+                not isinstance(metadata.get("compatible_game"), dict)
+                or not isinstance(metadata.get("information_state_size"), int)
+                or not isinstance(metadata.get("num_actions"), int)
             ):
                 raise RuntimeError(f"invalid compatibility metadata for {self._traverser_name!r}")
-            self._traverser_contract = {
-                "compatible_game": compatible_game,
-                "information_state_size": information_state_size,
-                "num_actions": num_actions,
-            }
-        return self._traverser_contract
+            self._cached_traverser_metadata = metadata
+        return metadata
 
 
 def _reject_scalar_adapted_policy_profile(policy_profile: PolicyProfile) -> None:

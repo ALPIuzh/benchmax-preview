@@ -46,6 +46,10 @@ benchmax show kuhn_poker    # one game, algorithm or evaluator
 benchmax --version
 ```
 
+The game and algorithm tables include each entry's native backend. Pass `--backend` to list only one of them, for
+example `benchmax games --backend jax` or `benchmax algorithms --backend torch`. Algorithms marked `auto`, such as
+`ippo` and `mappo`, run on JAX for JAX games and on Torch otherwise.
+
 ## Train and evaluate
 
 The commands below are the CLI equivalents of the Python `train()` and `game.evaluate()` calls. For further
@@ -62,8 +66,8 @@ benchmax evaluate --game rock_paper_scissors --policy training.json --output eva
 `--game` and `--policy`, a training result or policy manifest. Both wait, then print the result as JSON and write it
 to `--output`, which must be a new path. Pipe the output to `jq .metrics` to print only the metrics.
 
-The CLI trains MAPPO and IPPO, and evaluates with the game's default evaluator. For CFR, other evaluators or
-algorithm-specific settings, use Python.
+Use `--algorithm` to select a registered trainer. For example, `--game kuhn_poker --algorithm cfr` selects CFR.
+The CLI evaluates with the game's default evaluator. Use Python to select another evaluator or set CFR's iteration count.
 
 ## Run in the background
 
@@ -120,8 +124,8 @@ POLICY        GAME                 ALGORITHM  SEED  CONFIG
 ea89e61e342e  rock_paper_scissors  mappo      7     75d4e80dd19c
 ```
 
-`--use` takes `local:PATH` or `huggingface:OWNER/BUCKET[/PREFIX]`. Without it, both commands read the reference
-store set by `BENCHMAX_REFERENCE_BUCKET`. The commands read metadata only, so publish and load policies in Python.
+`--use` takes `local:PATH` or `huggingface:OWNER/BUCKET[/PREFIX]`. Without it, both commands read the public
+`ALPIuzh/benchmax-preview` reference store. Set `BENCHMAX_REFERENCE_BUCKET` to override it. The commands read metadata only, so publish and load policies in Python.
 
 ### Hugging Face buckets
 

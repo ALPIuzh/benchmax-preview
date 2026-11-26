@@ -3,6 +3,10 @@ evaluator: nash_conv
 description: |-
   Two-player, zero-sum Kuhn Poker backed by OpenSpiel.
 
+  This is the default configuration. OpenSpiel's ``players`` parameter can
+  select three-player Kuhn; the spaces and exact NashConv evaluator adapt to
+  the requested player count. The rules below describe the two-player default.
+
   Kuhn Poker uses a three-card deck containing jack, queen, and king. Both
   players ante one chip, receive one private card, and leave the third card
   unseen. Player 0 acts first. A hand ends when a player folds or when the

@@ -13,6 +13,7 @@ import os
 import shlex
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -20,14 +21,16 @@ from benchmax.execution.artifacts.results import result_from_document
 from benchmax.utils.hashing import _sha256_file
 
 from benchmax.execution.targets.service import (  # isort: skip
-    _JOB_ID, _TERMINAL_STATES, JobError, JobFailedError, JobSubmissionUnknownError, _now, _publish_result, _read_json,
-    _release_output_reservation, _reserve_output, _scheduler_id, _state_lock, _validate_result, _write_state
+    _JOB_ID, _TERMINAL_STATES, JobError, JobFailedError, JobSubmissionUnknownError, _now,
+    _publish_attempt_result, _finish_attempt, _read_json, _release_output_reservation, _reserve_output,
+    _scheduler_id, _state_lock, _validate_result, _write_state
 )
 from benchmax.execution.specs import (  # isort: skip
-    TrainingSpec, _ArtifactMetadata, _ReferenceSpec, load_workload, workload_from_document
+    TrainingSpec, _ArtifactMetadata, _ReferenceSpec, load_workload, validate_workload_resolution, workload_from_document
 )
-from benchmax.execution.targets.slurm.progress import _scheduler_state
+from benchmax.execution.targets.slurm.progress import _scheduler_state, slurm_progress
 from benchmax.execution.targets.slurm.target import SlurmTarget
+from benchmax.providers import list_providers
 from benchmax.utils.json import write_document
 
 
@@ -87,15 +90,12 @@ def _dependency_snapshot(reference, target: SlurmTarget) -> dict[str, Any]:
 
 def _submission(target: SlurmTarget, request: dict[str, Any], *, source_digest: str) -> dict[str, Any]:
     from benchmax.execution.jobs.outputs import dependency
-    from benchmax.execution.specs import validate_workload_resolution
 
     workload = workload_from_document(request["workload"])
     validate_workload_resolution(workload)
     reference = dependency(workload)
     upstream = _dependency_snapshot(reference, target) if reference is not None else None
     run = _directory(target, request["id"])
-    run.mkdir(parents=True, exist_ok=False)
-    write_document(workload, run / "spec.json")
     output = request.get("output")
 
     if output is None:
@@ -108,8 +108,12 @@ def _submission(target: SlurmTarget, request: dict[str, Any], *, source_digest: 
     if product.exists():
         raise JobError(f"output already exists: {product}")
 
+    run.mkdir(parents=True, exist_ok=False)
+    write_document(workload, run / "spec.json")
+
     # The selected environment/settings are a snapshot, independent of profile edits.
     record = {"id": run.name, "target": target.to_document(), "output": str(product), "output_reserved": True,
+              "checkpoint_layout": "job",
               "workload_digest": workload.digest, "source_digest": request["source_digest"],
               "target_source_digest": source_digest, "created_at": _now()}
     write_document(record, run / "job.json")
@@ -214,8 +218,7 @@ def _snapshot(target: SlurmTarget, run: Path, *, query_scheduler: bool = True) -
                 if observed.get("state") in {"failed", "cancelled"} or status == "COMPLETED":
                     final = observed.get("state", "failed")
                     message = f"Slurm {status} ({fields[2]}) without a completed result"
-                    _write_state(run, final, error=message, finished_at=_now())
-                    _release_output_reservation(Path(target.runs), record)
+                    _finish_attempt(run, record, final, error=message)
                 elif observed.get("state") == "running":
                     state = {**state, "state": "running"}
 
@@ -231,6 +234,9 @@ def _snapshot(target: SlurmTarget, run: Path, *, query_scheduler: bool = True) -
 
     document = {"id": run.name, "state": state["state"], "error": state.get("error"), "output": record["output"],
                 "workload": workload.to_document(), "scheduler_id": scheduler_id}
+    resolved = run / "resolved-spec.json"
+    if resolved.exists():
+        document["resolved_workload"] = load_workload(resolved).to_document()
 
     if state["state"] == "succeeded":
         path = run / "result.json"
@@ -277,7 +283,6 @@ def run_attempt(run: Path) -> None:
                 raise JobError("installed BenchMAX source has drifted since submission (strict_source=True)")
 
             from benchmax.execution.jobs.workload import execute_workload
-            from benchmax.execution.specs import validate_workload_resolution
 
             validate_workload_resolution(workload)
 
@@ -296,19 +301,14 @@ def run_attempt(run: Path) -> None:
                 return result_from_document(snapshot["result"]).policy, state
 
             result = execute_with_references(workload, Path(record["output"]), run=run,
-                                             resolve_dependency=resolve_dependency, executor=execute_workload)
-            _validate_result(result, workload=workload)
-            write_document(result, run / "result.json")
-
+                                             resolve_dependency=resolve_dependency,
+                                             executor=partial(execute_workload, run=run))
             with _state_lock(run):
-                _publish_result(result, canonical=run / "result.json", output=Path(record["output"]))
-                _write_state(run, "succeeded", finished_at=_now(), result_sha256=_sha256_file(run / "result.json"))
+                _publish_attempt_result(run, record, workload, result)
         except BaseException as error:
             with _state_lock(run):
-                _write_state(run, "failed", finished_at=_now(), error=f"{type(error).__name__}: {error}")
+                _finish_attempt(run, record, "failed", error=f"{type(error).__name__}: {error}")
             raise
-        finally:
-            _release_output_reservation(run.parent, record)
 
 
 def dispatch(request: dict[str, Any]) -> dict[str, Any]:
@@ -336,8 +336,6 @@ def dispatch(request: dict[str, Any]) -> dict[str, Any]:
 
     if operation == "audit":
         from benchmax.execution.audit.resources import audit_workload
-        from benchmax.execution.specs import validate_workload_resolution
-        from benchmax.providers import list_providers
 
         workload = workload_from_document(request["workload"])
         validate_workload_resolution(workload)
@@ -362,28 +360,36 @@ def dispatch(request: dict[str, Any]) -> dict[str, Any]:
 
     run = _directory(target, request["id"])
 
+    if operation == "checkpoints":
+        from benchmax.execution.jobs.checkpoints import checkpoint_request, job_checkpoint_directory
+
+        fields = {key: request[key] for key in ("checkpoint", "token", "after") if key in request}
+        if request["action"] == "download":
+            fields["limit"] = target.transfer_limit_bytes
+        return checkpoint_request(job_checkpoint_directory(run), request["action"], **fields)
+
     if operation == "status":
         return _snapshot(target, run)
 
     if operation == "progress":
-        from benchmax.execution.targets.slurm.progress import slurm_progress
-
         return slurm_progress(target, run.name)
 
     if operation == "cancel":
-        state = _read_json(run / "state.json")["state"]
-
-        if state not in _TERMINAL_STATES:
-            scheduler_id = _scheduler_id(run)
-            if scheduler_id is None:
-                raise JobError(f"cannot cancel {run.name}: no persisted Slurm scheduler ID")
-
-            _run(["scancel", scheduler_id], timeout=target.command_timeout)
+        with _state_lock(run):
+            state = _read_json(run / "state.json")["state"]
+            if state not in _TERMINAL_STATES:
+                scheduler_id = _scheduler_id(run)
+                selector = [scheduler_id] if scheduler_id is not None else ["--name", f"benchmax-{run.name}"]
+                _run(["scancel", *selector], timeout=target.command_timeout)
+                if scheduler_id is None:
+                    # The same lock prevents a late allocation from starting before this terminal state is saved.
+                    _finish_attempt(run, _read_json(run / "job.json"), "cancelled", error="Slurm CANCELLED by user")
 
         return {"id": run.name}
 
     if operation == "download":
         from benchmax.execution.targets.slurm.transfer import pack_policy
+
         snapshot = _snapshot(target, run, query_scheduler=False)
         if snapshot["state"] != "succeeded":
             raise JobError("policy download requires a succeeded training job")

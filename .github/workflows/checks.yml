@@ -17,7 +17,8 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-      - run: uv run --no-project --with ruff ruff check src tests
+      - run: uv sync --locked --python 3.12 --only-group dev
+      - run: uv run --no-sync ruff check src tests
 
   test:
     runs-on: ubuntu-latest
@@ -26,15 +27,10 @@ jobs:
       matrix:
         include:
           - install: base
-            python: "3.11"
             extras: ""
-          - install: base
-            python: "3.12"
-            extras: ""
-          - install: training
-            python: "3.11"
-            extras: "--extra training"
-    name: test (${{ matrix.install }}, python ${{ matrix.python }})
+          - install: optional
+            extras: "--extra training --extra jax --extra pgx --extra stockfish --group tuning"
+    name: test (${{ matrix.install }}, python 3.12)
     steps:
       - uses: actions/checkout@v4
 
@@ -48,26 +44,27 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-      - run: uv python install ${{ matrix.python }}
-
-      - run: uv sync --python ${{ matrix.python }} ${{ matrix.extras }}
+      - run: uv python install 3.12
+      - run: uv sync --locked --python 3.12 ${{ matrix.extras }}
 
       # A missing optional dependency makes its tests skip rather than fail, so
       # the suite would stay green while an entire subsystem went unexercised.
       # Assert the environment is what this job claims before trusting a pass.
       - name: Check the installed environment matches the job
         run: |
-          uv run python - <<'PY'
+          uv run --no-sync python - <<'PY'
           import importlib.util, sys
           install = "${{ matrix.install }}"
-          for module, wanted in (
-              ("benchmarl", install == "training"),
-              ("huggingface_hub", True),
-          ):
+          for module in ("huggingface_hub", "benchmarl", "jax", "flax", "optax", "pgx", "chess", "optuna"):
+              wanted = module == "huggingface_hub" or install == "optional"
               found = importlib.util.find_spec(module) is not None
               if wanted != found:
                   sys.exit(f"expected {module} {'present' if wanted else 'absent'}, found {found}")
           print("environment matches:", "${{ matrix.install }}")
           PY
 
-      - run: uv run pytest -q
+      - run: uv run --no-sync pytest -q -n 2 --dist loadfile --durations=15
+        env:
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"

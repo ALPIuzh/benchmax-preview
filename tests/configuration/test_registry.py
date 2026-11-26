@@ -16,11 +16,18 @@ BARE_NAMES = [
 
 #: Raw provider entries that ship a configuration; also listed.
 PROVIDER_ENTRIES = [
+    "benchmarl.pettingzoo.simple_spread",
+    "benchmarl.vmas.navigation",
     "openspiel.connect_four",
     "openspiel.dark_hex",
     "openspiel.kuhn_poker",
     "openspiel.phantom_ttt",
+    "pgx.2048", "pgx.animal_shogi", "pgx.backgammon", "pgx.chess", "pgx.connect_four", "pgx.gardner_chess",
+    "pgx.go_9x9", "pgx.go_19x19", "pgx.hex", "pgx.kuhn_poker", "pgx.leduc_holdem", "pgx.minatar-asterix",
+    "pgx.minatar-breakout", "pgx.minatar-freeway", "pgx.minatar-seaquest", "pgx.minatar-space_invaders",
+    "pgx.othello", "pgx.shogi", "pgx.sparrow_mahjong", "pgx.tic_tac_toe",
 ]
+
 
 def test_games_declare_which_library_implements_them() -> None:
     assert load_game("kuhn_poker").provenance == "openspiel"
@@ -34,9 +41,7 @@ def test_overrides_replace_configuration_keys() -> None:
     assert load_game("kuhn_poker").evaluator is not None
 
 
-def test_list_available_games_does_not_instantiate_games(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_list_available_games_does_not_instantiate_games(monkeypatch: pytest.MonkeyPatch) -> None:
     def fail_if_called(*args: object, **kwargs: object) -> None:
         pytest.fail("list_available_games() instantiated a game")
 

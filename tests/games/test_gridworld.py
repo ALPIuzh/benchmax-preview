@@ -6,6 +6,7 @@ import pytest
 from benchmax import load_game
 from benchmax.evaluation import DiscountedNashGapEvaluator
 from benchmax.games.tabular import Gridworld, TabularMarkovGame
+from tests.helpers import single_row_actions
 
 GAMMA = 0.9
 
@@ -47,22 +48,22 @@ def test_episodes_never_end(game: Gridworld) -> None:
     time_step = env.reset(seed=0)
 
     for _ in range(50):
-        assert not time_step.terminated
-        assert not time_step.truncated
-        assert time_step.players_to_act == (0, 1)
-        time_step = env.step({0: 1, 1: 1})
+        assert not time_step.terminated[0]
+        assert not time_step.truncated[0]
+        assert all(time_step.players_to_act[player][0] for player in game.players)
+        time_step = env.step(single_row_actions({0: 1, 1: 1}))
 
-    assert not time_step.terminated
+    assert not time_step.terminated[0]
 
 
 def test_starts_where_the_configuration_says(game: Gridworld) -> None:
     assert game.goal_cell == 2
     start = int(np.argmax(game.initial_state_distribution))
-    assert game.states[start] == (1 * 3 + 0, 2 * 3 + 1)
+    assert game.states[start] == (3, 7)
 
     env = game.new_env()
     observation = env.reset(seed=0).observations[0]
-    assert game.state_indices(np.asarray([observation]))[0] == start
+    assert game.state_indices(observation)[0] == start
 
 
 def test_state_indices_round_trip(game: Gridworld) -> None:
@@ -90,10 +91,18 @@ def test_state_indices_rejects_foreign_observations(game: Gridworld) -> None:
         game.state_indices(np.full((1, 72), 0.5))
 
 
-def test_a_wall_keeps_an_agent_in_place(game: Gridworld) -> None:
-    state = game.states.index((0, 4))
-    successor = int(np.argmax(game.transitions[state, 2, 0]))
-    assert game.states[successor][0] == 0
+@pytest.mark.parametrize(
+    "positions,actions,expected",
+    [
+        pytest.param((0, 4), (2, 0), (0, 3), id="wall"),
+        pytest.param((3, 5), (1, 0), (3, 5), id="collision"),
+        pytest.param((3, 4), (1, 0), (3, 4), id="swap"),
+    ],
+)
+def test_movement_rules(game, positions, actions, expected):
+    state = game.states.index(positions)
+    successor = int(np.argmax(game.transitions[state, *actions]))
+    assert game.states[successor] == expected
 
 
 def test_the_goal_absorbs(game: Gridworld) -> None:
@@ -104,21 +113,13 @@ def test_the_goal_absorbs(game: Gridworld) -> None:
         assert game.states[successor][0] == 2
 
 
-@pytest.mark.parametrize("positions", [(3, 5), (3, 4)], ids=["collision", "swap"])
-def test_agents_that_would_collide_or_swap_both_stay(game: Gridworld, positions) -> None:
-    state = game.states.index(positions)
-    successor = int(np.argmax(game.transitions[state, 1, 0]))
-    assert game.states[successor] == positions
-
-
 def test_payoffs_are_zero_sum_and_paid_at_the_goal(game: Gridworld) -> None:
     reaching = [
         (state, action_0, action_1)
         for state in range(game.num_states)
         for action_0 in range(4)
         for action_1 in range(4)
-        if game.states[int(np.argmax(game.transitions[state, action_0, action_1]))][0]
-        == game.goal_cell
+        if game.states[int(np.argmax(game.transitions[state, action_0, action_1]))][0] == game.goal_cell
     ]
     assert reaching
     assert all(game.payoffs[key] == 1.0 for key in reaching)
@@ -144,9 +145,7 @@ def test_a_best_responding_player_cannot_improve(game: Gridworld) -> None:
         values = updated
 
     policy_1 = np.zeros((72, 4))
-    policy_1[
-        np.arange(72), np.argmax(rewards + GAMMA * transitions.dot(values), axis=1)
-    ] = 1.0
+    policy_1[np.arange(72), np.argmax(rewards + GAMMA * transitions.dot(values), axis=1)] = 1.0
 
     result = game.evaluate(tabular_profile(game, {0: policy_0, 1: policy_1}))
     assert result["player_improvements"][1] == pytest.approx(0.0, abs=1e-5)
@@ -165,9 +164,7 @@ def test_improvements_are_never_negative(game: Gridworld) -> None:
         result = game.evaluate(tabular_profile(game, policies))
         assert min(result["player_improvements"].values()) >= -1e-6
         assert result["nash_gap"] == max(result["player_improvements"].values())
-        assert result["nash_conv"] == pytest.approx(
-            sum(result["player_improvements"].values())
-        )
+        assert result["nash_conv"] == pytest.approx(sum(result["player_improvements"].values()))
 
 
 def test_uniform_play_is_exploitable(game: Gridworld) -> None:
@@ -175,41 +172,46 @@ def test_uniform_play_is_exploitable(game: Gridworld) -> None:
     assert result["nash_gap"] > 1.0
 
 
-def test_rejects_a_start_off_the_grid() -> None:
-    with pytest.raises(ValueError, match="off the grid"):
-        gridworld(goal=(0, 2), initial_state=((0, 0), (9, 9)))
-
-
-def test_rejects_both_agents_starting_on_one_cell() -> None:
-    with pytest.raises(ValueError, match="both agents on one cell"):
-        gridworld(goal=(0, 2), initial_state=((1, 1), (1, 1)))
-
-
-def test_rejects_a_parameter_the_game_does_not_have() -> None:
-    with pytest.raises(ValueError, match="not a gridworld parameter"):
-        gridworld(rowz=4)
+@pytest.mark.parametrize(
+    "params,message",
+    [
+        pytest.param({"goal": (0, 2), "initial_state": ((0, 0), (9, 9))}, "off the grid", id="off-grid"),
+        pytest.param({"goal": (0, 2), "initial_state": ((1, 1), (1, 1))}, "both agents on one cell", id="overlap"),
+        pytest.param({"rowz": 4}, "not a gridworld parameter", id="unknown-parameter"),
+        pytest.param({"rows": 1, "columns": 2, "seed": 0}, "at least three cells", id="too-small"),
+    ],
+)
+def test_invalid_layout_parameters(params, message):
+    with pytest.raises(ValueError, match=message):
+        gridworld(**params)
 
 
 def test_a_stated_layout_ignores_the_seed() -> None:
-    layouts = {
-        gridworld(
-            goal=(0, 2), initial_state=((1, 0), (2, 1)), seed=seed
-        ).goal_cell
-        for seed in (0, 1, 2, None)
-    }
+    layouts = {gridworld(goal=(0, 2), initial_state=((1, 0), (2, 1)), seed=seed).goal_cell for seed in (0, 1, 2, None)}
     assert layouts == {2}
 
 
-@pytest.mark.parametrize("params", [{}, {"seed": 7}], ids=["default-seed", "explicit-seed"])
-def test_seeded_layouts_are_reproducible(params) -> None:
+@pytest.mark.parametrize("params", [{}, {"seed": 7}], ids=["default", "explicit"])
+def test_seeded_layouts_are_reproducible(params):
     first, second = gridworld(**params), gridworld(**params)
     assert 0 <= first.goal_cell < 9
     assert first.goal_cell == second.goal_cell
-    assert np.array_equal(first.initial_state_distribution, second.initial_state_distribution)
+    np.testing.assert_array_equal(first.initial_state_distribution, second.initial_state_distribution)
 
 
 def test_drawing_from_fresh_entropy_must_be_asked_for_and_warns() -> None:
     with pytest.warns(UserWarning, match="seed=None"):
+        gridworld(seed=None)
+
+
+def test_fresh_layout_entropy_can_be_forbidden() -> None:
+    from benchmax.seeding import EntropyDisabledError, forbid_entropy
+
+    with (
+        forbid_entropy(),
+        pytest.warns(UserWarning, match="fresh entropy"),
+        pytest.raises(EntropyDisabledError, match="layout requested fresh entropy"),
+    ):
         gridworld(seed=None)
 
 
@@ -245,18 +247,16 @@ def test_params_record_a_drawn_layout_well_enough_to_ask_for_it_again() -> None:
     drawn = gridworld(seed=11)
     rebuilt = gridworld(**drawn.params)
     assert rebuilt.goal_cell == drawn.goal_cell
-    assert np.array_equal(
-        rebuilt.initial_state_distribution, drawn.initial_state_distribution
-    )
+    assert np.array_equal(rebuilt.initial_state_distribution, drawn.initial_state_distribution)
 
 
-def test_params_record_a_stated_layout_over_the_drawn_one() -> None:
-    partly_drawn = gridworld(goal=(0, 2), seed=11)
-    assert partly_drawn.params["goal"] == (0, 2)
-    assert (
-        partly_drawn.params["initial_state"]
-        == gridworld(seed=11).params["initial_state"]
-    )
+@pytest.mark.parametrize("given", [{"goal": (0, 1)}, {"initial_state": ((0, 0), (0, 1))}])
+def test_partial_layout_preserves_given_cells_and_draws_distinct_cells(given) -> None:
+    params = {"rows": 1, "columns": 3, "seed": 0, **given}
+    drawn = gridworld(**params)
+    assert drawn.params.items() >= given.items()
+    assert len({drawn.params["goal"], *drawn.params["initial_state"]}) == 3
+    assert drawn.params == gridworld(**params).params
 
 
 def test_params_record_only_what_the_instance_needed() -> None:
@@ -264,11 +264,6 @@ def test_params_record_only_what_the_instance_needed() -> None:
         "goal": (0, 2),
         "initial_state": ((1, 0), (2, 1)),
     }
-
-
-def test_a_grid_too_small_to_draw_a_layout_is_refused() -> None:
-    with pytest.raises(ValueError, match="at least three cells"):
-        gridworld(rows=1, columns=2, seed=0)
 
 
 def test_state_index_of_matches_the_state_table(game: Gridworld) -> None:
@@ -300,17 +295,6 @@ def test_tabular_profile_rejects_a_malformed_strategy(game: Gridworld) -> None:
         )
 
 
-def test_fresh_layout_entropy_can_be_forbidden() -> None:
-    from benchmax.seeding import EntropyDisabledError, forbid_entropy
-
-    with (
-        forbid_entropy(),
-        pytest.warns(UserWarning, match="fresh entropy"),
-        pytest.raises(EntropyDisabledError, match="layout requested fresh entropy"),
-    ):
-        gridworld(seed=None)
-
-
 @pytest.mark.parametrize("changes", [
     {"transitions": np.array(1.0)},
     {"transitions": np.ones((2, 1, 3))},
@@ -321,6 +305,7 @@ def test_fresh_layout_entropy_can_be_forbidden() -> None:
     {"transitions": np.full((2, 1, 2), np.nan)},
     {"rewards": {0: np.full((2, 1), np.inf)}},
     {"observation_table": np.array([[0.0], [np.nan]])},
+    {"observation_table": np.array([[0.0], [-0.0]])},
     {"observation_table": np.empty((2, 0))},
     {"discount": None},
 ])
@@ -331,3 +316,19 @@ def test_tabular_model_rejects_invalid_data_at_construction(changes) -> None:
     }
     with pytest.raises(ValueError):
         TabularMarkovGame(name="invalid", **(arguments | changes))
+
+
+def test_tabular_model_normalizes_roundoff_in_probabilities():
+    game = TabularMarkovGame(
+        name="rounded", transitions=np.full((2, 1, 2), 0.5000001), rewards={0: np.zeros((2, 1))},
+        initial_state_distribution=[0.5, 0.500001], discount=0.9
+    )
+    game.new_env().reset(seed=0)
+    np.testing.assert_allclose(game.transitions.sum(axis=-1), 1, rtol=0, atol=1e-15)
+    np.testing.assert_allclose(game.initial_state_distribution.sum(), 1, rtol=0, atol=1e-15)
+
+
+def test_state_indices_treats_signed_zeros_equally(game):
+    observations = game.observation_table.copy()
+    observations[observations == 0] = -0.0
+    np.testing.assert_array_equal(game.state_indices(observations), np.arange(game.num_states))

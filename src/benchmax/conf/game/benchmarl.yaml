@@ -1,0 +1,6 @@
+"vmas.navigation":
+  dependency: vmas
+
+"pettingzoo.simple_spread":
+  dependency: pettingzoo.mpe.simple_spread_v3
+  requirement: "pettingzoo[mpe]==1.24.3"

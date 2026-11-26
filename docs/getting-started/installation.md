@@ -48,6 +48,12 @@ For IPPO, MAPPO, IQL, approximate response training, or loading the pretrained e
 uv sync --locked --extra training
 ```
 
+For PGX games:
+
+```sh
+uv sync --locked --extra pgx
+```
+
 For Jupyter notebooks:
 
 ```sh
@@ -55,7 +61,9 @@ uv sync --locked --group notebook
 uv run jupyter lab
 ```
 
-Use both flags when you need training and notebooks. Keep them on later `uv sync` calls, and retain `CMAKE_PREFIX_PATH` on macOS when rebuilding.
+Native JAX training needs `--extra jax`, and the Stockfish evaluator needs `--extra stockfish`.
+
+Combine `--extra training` with `--group notebook` to train from a notebook. Keep them on later `uv sync` calls, and retain `CMAKE_PREFIX_PATH` on macOS when rebuilding.
 
 ## Next step
 

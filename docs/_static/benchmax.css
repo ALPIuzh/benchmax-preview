@@ -5,17 +5,23 @@
   --benchmax-rule: #dfe3e8;
   --benchmax-muted: #56616f;
   --benchmax-preview: #ff3333;
+  --benchmax-output-bg: #f7f8fa;
+  --benchmax-scrollbar: #d3d8de;
 }
 body[data-theme="dark"] {
   --benchmax-rule: #343e50;
   --benchmax-muted: #b1bacb;
   --benchmax-preview: #ff6666;
+  --benchmax-output-bg: #1a1f29;
+  --benchmax-scrollbar: #3a4456;
 }
 @media (prefers-color-scheme: dark) {
   body:not([data-theme="light"]) {
     --benchmax-rule: #343e50;
     --benchmax-muted: #b1bacb;
     --benchmax-preview: #ff6666;
+    --benchmax-output-bg: #1a1f29;
+    --benchmax-scrollbar: #3a4456;
   }
 }
 body { font-size: 1rem; font-weight: 400; }
@@ -29,6 +35,10 @@ article #benchmax > h1 { font-size: 2.7rem; margin-bottom: .5rem; letter-spacing
 .benchmax-subtitle { font-size: 1.2rem; line-height: 1.5; color: var(--color-foreground-secondary); margin: 0 0 1.5rem; }
 .benchmax-subtitle p { margin-top: 0; }
 .benchmax-preview { color: var(--benchmax-preview); }
+/* Same top margin and line height as Furo's content icons, so the link sits on their row. */
+.benchmax-notebook-source { margin: 1.5rem 0 .4rem; font-size: .8rem; line-height: 1.25rem; }
+.benchmax-notebook-source a { color: var(--benchmax-muted); text-decoration: none; }
+.benchmax-notebook-source a:hover { color: var(--color-brand-primary); }
 .sidebar-drawer { border-right: 1px solid var(--benchmax-rule); }
 .benchmax-brand { align-items: flex-start; padding-top: 1.7rem; gap: .4rem; }
 .benchmax-brand, .benchmax-brand:visited { color: var(--color-foreground-primary); }
@@ -42,25 +52,195 @@ article #benchmax > h1 { font-size: 2.7rem; margin-bottom: .5rem; letter-spacing
 .sidebar-tree .caption { font-size: .78rem; font-weight: 600; letter-spacing: 0; text-transform: none; color: var(--color-foreground-primary); }
 .sidebar-tree .reference { font-size: .85rem; }
 .sidebar-tree .current-page > .reference { border-left: 2px solid var(--color-brand-primary); }
-.highlight { border: 1px solid var(--benchmax-rule); border-radius: 3px; }
-.highlight pre { font-size: .82rem; line-height: 1.65; padding: 1rem 1.1rem; }
+.highlight { border: 1px solid var(--benchmax-rule); border-radius: 6px; background: var(--color-background-primary); }
+.highlight pre { font-size: .82rem; line-height: 1.65; padding: 1rem 1.1rem; background: transparent; }
+
+/* Thin, quiet scrollbars for code and outputs that overflow horizontally. */
+.highlight pre, div:is(.cell_output, .cell-output) {
+  scrollbar-width: thin;
+  scrollbar-color: var(--benchmax-scrollbar) transparent;
+}
+.highlight pre::-webkit-scrollbar, div:is(.cell_output, .cell-output)::-webkit-scrollbar { width: 6px; height: 6px; }
+.highlight pre::-webkit-scrollbar-track, div:is(.cell_output, .cell-output)::-webkit-scrollbar-track { background: transparent; }
+.highlight pre::-webkit-scrollbar-thumb, div:is(.cell_output, .cell-output)::-webkit-scrollbar-thumb { background: var(--benchmax-scrollbar); border-radius: 3px; }
+.highlight pre:hover::-webkit-scrollbar-thumb { background: var(--benchmax-muted); }
+.highlight button.copybtn,
+.highlight button.copybtn:hover,
+.highlight button.copybtn:active { background: transparent; }
 .literal-block-wrapper { margin: 1.2rem 0; }
 .code-block-caption, .code-block-caption .caption-text { color: var(--benchmax-muted); font-size: .78rem; font-weight: 500; text-align: left; }
 .admonition { border-radius: 3px; box-shadow: none; border: 1px solid var(--benchmax-rule); }
 .admonition > .admonition-title { font-size: .85rem; }
 article table.docutils { width: 100%; box-shadow: none; border: 1px solid var(--benchmax-rule); }
 .benchmax-attribution { font-size: .85rem; color: var(--benchmax-muted); border-top: 1px solid var(--benchmax-rule); padding-top: 1.2rem; margin-top: 2rem; }
-.benchmax-footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .5rem; border-top: 1px solid var(--benchmax-rule); padding-top: 1rem; margin-bottom: .8rem; font-size: .72rem; color: var(--benchmax-muted); }
+footer { border-top: 1px solid var(--benchmax-rule); padding-top: 1rem; }
+footer .bottom-of-page { align-items: flex-start; flex-direction: row; flex-wrap: wrap; gap: .5rem; text-align: left; }
+footer .right-details { margin-left: auto; }
+footer .bottom-of-page .icons { font-size: var(--font-size--small); }
+footer .icons .benchmax-github { display: inline-flex; align-items: center; gap: .35rem; white-space: nowrap; }
+footer .icons .benchmax-github svg { flex: none; overflow: visible; }
 @media (max-width: 46em) {
   article h1 { font-size: 1.85rem; }
   article #benchmax > h1 { font-size: 2.2rem; }
   .benchmax-subtitle { font-size: 1.1rem; }
 }
-@media print {
-  .benchmax-footer { display: none; }
+
+/* API reference: each documented object gets a clear header and boundary. */
+article section > dl.py { margin: 2.75rem 0 1.5rem; }
+article section > dl.py > dt.sig {
+  margin: 0;
+  padding-top: .6rem;
+  padding-bottom: .6rem;
+  background: var(--color-background-secondary);
+  border-left: 3px solid var(--color-brand-primary);
+  border-radius: 0 3px 3px 0;
+}
+article dl.py > dt.sig > dl + .sig-paren { margin-left: -.6ch; }
+article dl.py > dd { margin-left: 1.25rem; }
+article dl.py > dd > p:first-child { margin-top: .75rem; }
+article dl.field-list > dt { font-size: .72rem; letter-spacing: .04em; color: var(--benchmax-muted); }
+
+.api-members { margin: 1.25rem 0; border: 1px solid var(--benchmax-rule); border-radius: 3px; overflow: hidden; }
+.api-members > summary {
+  display: flex;
+  align-items: center;
+  gap: .6rem;
+  padding: .55rem 1rem;
+  background: var(--color-background-secondary);
+  color: var(--color-foreground-secondary);
+  font-size: .85rem;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+}
+.api-members > summary::-webkit-details-marker { display: none; }
+.api-members > summary::before {
+  content: "";
+  width: .4rem;
+  height: .4rem;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform .15s;
+}
+.api-members[open] > summary { border-bottom: 1px solid var(--benchmax-rule); }
+.api-members[open] > summary::before { transform: rotate(45deg); }
+.api-members .api-count { font-weight: 400; color: var(--benchmax-muted); }
+.api-members > dl.py { margin: 0; padding: .9rem 1rem; }
+.api-members > dl.py + dl.py { border-top: 1px solid var(--benchmax-rule); }
+.api-members > dl.py > dd > :last-child { margin-bottom: 0; }
+
+/* Notebook cells: one card per cell, with the code on white and its output on a light tint below. */
+div.cell { margin-bottom: 1.75rem; border: 1px solid var(--benchmax-rule); border-radius: 6px; overflow: hidden; }
+div.cell > div:is(.cell_input, .cell-input) { border: 0; border-radius: 0; background: var(--color-background-primary); }
+div.cell div:is(.cell_input, .cell-input) > div { margin: 0; }
+div.cell > div:is(.cell_input, .cell-input) .highlight { border: 0; border-radius: 0; }
+/* A folded input has a standalone toggle; only the revealed code gets a frame. */
+div.cell.tag_hide-input { border: 0; border-radius: 0; overflow: visible; }
+div.cell.tag_hide-input > details.above-input {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+}
+div.cell.tag_hide-input > details.above-input > summary { margin: 0; padding: 0; }
+div.cell.tag_hide-input > details.above-input > summary > p.admonition-title {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--color-foreground-secondary);
+  font-size: 1rem;
+  font-weight: 400;
+}
+div.cell.tag_hide-input > details.above-input > summary > p.admonition-title::before { display: none; }
+div.cell.tag_hide-input > details.above-input > .cell_input {
+  margin: .6rem 0 0;
+  padding: 0;
+  border: 1px solid var(--benchmax-rule);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--color-background-primary);
+}
+div.cell.tag_hide-input > details.above-input .highlight { border: 0; border-radius: 0; }
+div.cell.tag_hide-input > .cell_output {
+  margin-top: .6rem;
+  border: 1px solid var(--benchmax-rule);
+  border-radius: 6px;
+  overflow: hidden;
+}
+div.cell.tag_hide-input:has(> .cell_output) > details.above-input > .cell_input {
+  border-bottom: 0;
+  border-radius: 6px 6px 0 0;
+}
+div.cell.tag_hide-input > details.above-input[open] + .cell_output { margin-top: 0; border-radius: 0 0 6px 6px; }
+div.cell :is(.cell_output, .cell-output) {
+  display: flow-root; /* Keep figure margins inside the tinted output area. */
+  position: relative;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--benchmax-rule);
+  background: var(--benchmax-output-bg);
+}
+div.cell :is(.cell_output, .cell-output)::before {
+  content: "Output";
+  position: absolute;
+  top: 1.2rem; /* Centered on the first output line. */
+  right: .9rem;
+  line-height: 1;
+  color: var(--benchmax-muted);
+  font-size: .6rem;
+  font-weight: 500;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  opacity: .55;
+  pointer-events: none;
+}
+/* MyST-NB adds a top margin to text outputs with a more specific selector, hence div.cell. */
+div.cell :is(.cell_output, .cell-output) > .output,
+:is(.cell_output, .cell-output) .output .highlight { margin: 0; border: 0; border-radius: 0; background: transparent; }
+:is(.cell_output, .cell-output) .output .highlight pre { padding: .85rem 1.1rem; font-size: .8rem; line-height: 1.6; }
+:is(.cell_output, .cell-output) .output + .output { border-top: 1px solid var(--benchmax-rule); }
+/* Figures are rendered on white, so they sit on the tinted output as small cards. */
+:is(.cell_output, .cell-output) img { display: block; max-width: 100%; height: auto; margin: 1rem auto; border-radius: 4px; }
+
+/* Rich BenchMAX displays share the documentation cell's frame; standalone Jupyter keeps the inline frame. */
+div.cell :is(.cell_output, .cell-output) :is(.benchmax-progress, .benchmax-reference) {
+  border: 0 !important;
+  border-radius: 0 !important;
 }
 
-.api-members { margin: 1rem 0; border: 1px solid var(--benchmax-rule); border-radius: 3px; padding: .65rem 1rem; }
-.api-members > summary { cursor: pointer; font-weight: 600; }
-.api-members[open] > summary { margin-bottom: 1rem; }
-.api-members > dl:last-child { margin-bottom: 0; }
+.example-setup { margin: 1rem 0; }
+.example-setup > summary { cursor: pointer; color: var(--color-foreground-secondary); }
+
+/* Code names that link to the API reference, and the preview shown when hovering them. */
+/* Pygments' dark theme underlines namespaces and classes even when they are not links. */
+body[data-theme] .highlight pre .nn,
+body[data-theme] .highlight pre .nc,
+body:not([data-theme]) .highlight pre .nn,
+body:not([data-theme]) .highlight pre .nc { text-decoration: none; }
+.highlight a.sphinx-codeautolink-a {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-decoration-color: color-mix(in srgb, currentColor 10%, transparent);
+  text-underline-offset: .25em;
+}
+.highlight a.sphinx-codeautolink-a:hover { text-decoration-color: var(--color-brand-primary); }
+.api-preview {
+  position: absolute;
+  z-index: 100;
+  max-width: min(34rem, calc(100vw - 1rem));
+  padding: .7rem .9rem;
+  background: var(--color-background-primary);
+  border: 1px solid var(--benchmax-rule);
+  border-left: 3px solid var(--color-brand-primary);
+  border-radius: 3px;
+  box-shadow: 0 6px 20px rgb(0 0 0 / 12%);
+  font-size: .85rem;
+  line-height: 1.55;
+  pointer-events: none;
+}
+.api-preview-signature { margin: 0 0 .4rem; font-family: var(--font-stack--monospace); font-size: .8rem; }
+.api-preview-signature dl, .api-preview-signature dd { display: inline; margin: 0; }
+.api-preview p { margin: 0; }

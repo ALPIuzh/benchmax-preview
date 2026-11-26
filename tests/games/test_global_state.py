@@ -1,8 +1,10 @@
 import math
 
+import numpy as np
 import pytest
 
 from benchmax import list_available_games, load_game
+from tests.helpers import first_legal_actions
 
 _STATE_SIZES = {
     "connect_four": 252,
@@ -33,39 +35,44 @@ def test_every_game_has_independent_environments_with_fixed_global_state(game_na
 
     time_step = env.reset(seed=7)
     initial_state = env.state()
-    assert sibling.reset(seed=7) == other_env.reset(seed=7) == time_step
-    assert sibling.state() == other_env.state() == initial_state
 
-    assert isinstance(initial_state, tuple)
-    assert len(initial_state) == state_size
-    assert all(isinstance(value, float) for value in initial_state)
+    for other in (sibling, other_env):
+        replayed = other.reset(seed=7)
+        np.testing.assert_array_equal(other.state(), initial_state)
 
-    actions = {
-        player: time_step.legal_actions[player][0]
-        for player in time_step.players_to_act
-    }
+        for player in game.players:
+            np.testing.assert_array_equal(replayed.observations[player], time_step.observations[player])
+
+    assert isinstance(initial_state, np.ndarray)
+    assert initial_state.shape == (1, state_size)
+    assert np.issubdtype(initial_state.dtype, np.floating)
+
+    actions = first_legal_actions(game, time_step)
     time_step = env.step(actions)
-    assert env.state() != initial_state
-    assert len(env.state()) == state_size
-    assert sibling.state() == other_env.state() == initial_state
-    assert sibling.step(actions) == other_env.step(actions) == time_step
+    assert not np.array_equal(env.state(), initial_state)
+    assert env.state().shape == (1, state_size)
+
+    for other in (sibling, other_env):
+        np.testing.assert_array_equal(other.state(), initial_state)
+        replayed = other.step(actions)
+        np.testing.assert_array_equal(other.state(), env.state())
+
+        for player in game.players:
+            np.testing.assert_array_equal(replayed.observations[player], time_step.observations[player])
+            np.testing.assert_array_equal(replayed.rewards[player], time_step.rewards[player])
 
     # A game with a discounted objective has no terminal state, so its rollout
     # is bounded here rather than by the game.
     steps = 1
 
-    while not time_step.terminated and steps < 100:
-        actions = {
-            player: time_step.legal_actions[player][0]
-            for player in time_step.players_to_act
-        }
-        time_step = env.step(actions)
+    while not time_step.terminated[0] and steps < 100:
+        time_step = env.step(first_legal_actions(game, time_step))
         steps += 1
 
     if game.discount is None:
-        assert time_step.terminated, f"{game_name} did not terminate within 100 steps"
+        assert time_step.terminated[0], f"{game_name} did not terminate within 100 steps"
 
-    assert len(env.state()) == state_size
+    assert env.state().shape == (1, state_size)
 
 
 def test_state_cases_cover_the_complete_registry() -> None:
@@ -88,15 +95,14 @@ def test_openspiel_global_state_contains_each_acting_players_observation() -> No
             offset += math.prod(game.observation_spaces[player])
 
         for player, observation in time_step.observations.items():
-            start = offsets[player]
-            stop = start + len(observation)
-            assert state[start:stop] == observation
+            if not time_step.players_to_act[player][0]:
+                continue
 
-        if time_step.terminated:
+            start = offsets[player]
+            stop = start + observation.shape[1]
+            np.testing.assert_array_equal(state[0, start:stop], observation[0])
+
+        if time_step.terminated[0]:
             break
 
-        actions = {
-            player: time_step.legal_actions[player][0]
-            for player in time_step.players_to_act
-        }
-        time_step = env.step(actions)
+        time_step = env.step(first_legal_actions(game, time_step))

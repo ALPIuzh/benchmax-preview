@@ -5,7 +5,7 @@ import pytest
 
 from benchmax import PolicyProfile, load_game
 from benchmax.evaluation import ApproximateExploitabilityEvaluator, MatrixEvaluator
-from benchmax.games.matrix import TwoPlayerZeroSumMatrixGame
+from benchmax.games.matrix import MatrixGame, TwoPlayerZeroSumMatrixGame
 from benchmax.games.tabular.game import TabularZeroSumMarkovGame
 from benchmax.seeding import forbid_entropy
 
@@ -48,13 +48,17 @@ def test_intermediate_openspiel_rewards_are_counted_once():
         "openspiel.repeated_game",
         params={"stage_game": {"name": "matrix_rps"}, "num_repetitions": 3},
     )
-    env = game.new_env()
-    assert env.reset(seed=7).rewards == {0: 0.0, 1: 0.0}
+    env = game.new_env(batch_size=3)
+    initial = env.reset(seed=7)
+    for rewards in initial.rewards.values():
+        np.testing.assert_array_equal(rewards, np.zeros(3))
     for _ in range(3):
-        step = env.step({0: 1, 1: 0})
-        assert step.rewards == {0: 1.0, 1: -1.0}
-    assert step.terminated
-    assert env.reset().rewards == {0: 0.0, 1: 0.0}
+        step = env.step({0: np.ones(3, dtype=int), 1: np.zeros(3, dtype=int)})
+        np.testing.assert_array_equal(step.rewards[0], np.ones(3))
+        np.testing.assert_array_equal(step.rewards[1], -np.ones(3))
+    assert step.terminated.all()
+    for rewards in env.reset().rewards.values():
+        np.testing.assert_array_equal(rewards, np.zeros(3))
 
     evaluator = ApproximateExploitabilityEvaluator(
         response_profiles={p: fixed(1, p) for p in game.players},
@@ -78,6 +82,23 @@ def test_reference_fallback_excludes_strictly_worse_responses():
     assert result["approximate_exploitability"] == 0
     assert result["raw_exploitability_standard_error"] == 0
     assert game.evaluate(fixed(0))["exploitability"] == 1  # Zero found does not imply an equilibrium.
+
+
+def test_reference_returns_do_not_depend_on_which_responses_are_selected():
+    # Each evaluation keeps the always-passing reference for a different player.
+    # Both test every profile on the same deals, so they share one baseline.
+    game = load_game("kuhn_poker")
+    results = [
+        game.evaluate(fixed(0), evaluator=ApproximateExploitabilityEvaluator(
+            response_profiles={p: fixed(int(p == bettor), p) for p in game.players},
+            episodes=64, validation_episodes=16, per_player_metrics=True,
+        ))
+        for bettor in game.players
+    ]
+    assert [result["response_policy_sources"] for result in results] == [
+        {0: "provided", 1: "reference"}, {0: "reference", 1: "provided"},
+    ]
+    assert results[0]["expected_returns"] == results[1]["expected_returns"]
 
 
 def test_continuing_returns_include_the_discounted_tail_without_rollouts(monkeypatch):
@@ -108,11 +129,13 @@ def test_continuing_returns_include_the_discounted_tail_without_rollouts(monkeyp
     assert result["episodes_per_profile"] == result["validation_episodes_per_candidate"] == 0
 
 
-def test_kuhn_sampled_best_responses_match_exact_with_batch_independent_seeds():
+@pytest.mark.parametrize("players", [2, 3])
+def test_kuhn_sampled_best_responses_match_exact_with_batch_independent_seeds(players):
     from open_spiel.python.algorithms.best_response import BestResponsePolicy
+    from open_spiel.python.algorithms.exploitability import nash_conv
     from open_spiel.python.policy import UniformRandomPolicy
 
-    game = load_game("kuhn_poker")
+    game = load_game("openspiel.kuhn_poker", params={"players": players}, evaluator=None)
     best = {p: BestResponsePolicy(game.spiel_game, p, UniformRandomPolicy(game.spiel_game)) for p in game.players}
     tables = {p: {} for p in game.players}
 
@@ -134,7 +157,7 @@ def test_kuhn_sampled_best_responses_match_exact_with_batch_independent_seeds():
     visit(game.spiel_game.new_initial_state())
     reference = PolicyProfile(lambda p, obs, actions, mask: mask / mask.sum(axis=1, keepdims=True))
     response = PolicyProfile(lambda p, obs, actions, mask: np.asarray([tables[p][tuple(row)] for row in obs]))
-    exact = game.evaluate(reference)
+    exact = nash_conv(game.spiel_game, UniformRandomPolicy(game.spiel_game), return_only_nash_conv=False)
     settings = {
         "response_profiles": {p: response for p in game.players},
         "episodes": 4096,
@@ -148,9 +171,37 @@ def test_kuhn_sampled_best_responses_match_exact_with_batch_independent_seeds():
     assert first == second
     for p in game.players:
         assert first["raw_player_improvements"][p] == pytest.approx(
-            exact["player_improvements"][p],
+            exact.player_improvements[p],
             abs=4 * first["player_improvement_standard_errors"][p],
         )
+    assert ("approximate_exploitability" in first) == (players == 2)
+    error = first["raw_nash_conv_standard_error"] if players == 3 else 2 * first["raw_exploitability_standard_error"]
+    assert first["approximate_nash_conv"] == pytest.approx(exact.nash_conv, abs=4 * error)
+
+
+@pytest.mark.parametrize("players", [(0, 1), (2, 7, 11)])
+@pytest.mark.parametrize("shift", [0, 100])
+def test_general_sum_gains_match_exact_and_ignore_reward_offsets(players, shift):
+    axes = np.indices((2,) * len(players))
+    rewards = {
+        player: shift * (index + 1) + 5 + (index + 2) * axes[index] + axes.sum(axis=0) - axes[index]
+        for index, player in enumerate(players)
+    }
+    game = MatrixGame(name="general_sum", rewards=rewards, evaluator=MatrixEvaluator())
+    evaluator = ApproximateExploitabilityEvaluator(
+        response_profiles={p: fixed(1, p) for p in players}, episodes=8, validation_episodes=4,
+    )
+    exact = game.evaluate(fixed(0))
+    with forbid_entropy():
+        result = game.evaluate(fixed(0), evaluator=evaluator)
+    assert result["player_improvements"] == exact["player_improvements"] == {
+        p: i + 2 for i, p in enumerate(players)
+    }
+    assert result["approximate_nash_conv"] == exact["nash_conv"]
+    assert result["approximate_nash_gap"] == exact["nash_gap"]
+    assert result["expected_returns"] == exact["expected_returns"]
+    assert result["raw_nash_conv_standard_error"] == 0
+    assert "approximate_exploitability" not in result
 
 
 def test_aggregate_uses_only_two_final_matchups_and_preserves_negative_response_returns(monkeypatch):
@@ -167,7 +218,7 @@ def test_aggregate_uses_only_two_final_matchups_and_preserves_negative_response_
 
     monkeypatch.setattr(evaluator, "_returns", returns)
     result = game.evaluate(fixed(0), evaluator=evaluator)
-    assert [stream for stream in calls if stream[0] == "test"] == [("test", 0), ("test", 1)]
+    assert [stream for stream in calls if stream[0] == "test"] == [("test",), ("test",)]
     assert result["response_returns"] == {0: 8, 1: -3}
     assert result["approximate_exploitability"] == 2.5
     assert result["raw_approximate_exploitability"] == 2.5
@@ -196,4 +247,17 @@ def test_rollouts_validate_batched_callables_that_are_not_policy_profiles():
         return np.tile([-1.0, 1.0, 1.0], (len(observations), 1))
 
     with pytest.raises(InvalidPolicyError, match="policy profile for player 0"):
-        sample_actions(game, negative_weights, [step], [python_generator(0)])
+        sample_actions(game, negative_weights, step, [python_generator(0)])
+
+
+@pytest.mark.parametrize(("settings", "error"), [
+    ({"warm_start": 1}, TypeError),
+    ({"deterministic_reference": "yes"}, TypeError),
+    ({"group_value": "max"}, ValueError),
+    ({"training_reset_horizon": 0}, ValueError),
+    ({"warm_start": True, "initial_policy": PolicyProfile(lambda p, obs, actions, mask: mask)}, ValueError),
+    ({"initial_critics": {0: {}, 1: {}}}, ValueError),
+])
+def test_invalid_response_settings_are_rejected(settings, error):
+    with pytest.raises(error):
+        ApproximateExploitabilityEvaluator(**settings)

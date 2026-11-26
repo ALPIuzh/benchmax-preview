@@ -3,37 +3,43 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import closing
 from random import Random
 
 import numpy as np
 
+from benchmax.arrays import sample_categorical, to_numpy
 from benchmax.core import Game, TimeStep
 from benchmax.policy import PolicyProfile, PolicyProfileLike, _as_policy_profile
 from benchmax.seeding import derive_seed, python_generator, validate_seed
-from benchmax.types import Action, Player
+from benchmax.types import Player
 
 
 def sample_actions(
     game: Game,
     profile: PolicyProfileLike,
-    steps: Sequence[TimeStep],
+    step: TimeStep,
     rngs: Sequence[Random],
     *,
     players: Sequence[Player] | None = None,
-) -> list[dict[Player, Action]]:
-    """Query each acting player's policy once per batch, never at hidden states."""
+    mask: np.ndarray | None = None,
+) -> dict[Player, np.ndarray]:
+    """Sample one action per row, querying the policy only for players who act in selected rows."""
     profile = _as_policy_profile(profile)
-    actions: list[dict[Player, Action]] = [{} for _ in steps]
+    actions = {player: np.zeros(step.batch_size, dtype=int) for player in game.players}
     for player in game.players if players is None else players:
-        rows = [i for i, step in enumerate(steps) if player in step.players_to_act]
-        if not rows:
+        active = step.players_to_act[player]
+        if mask is not None:
+            active = active & mask
+        rows = np.flatnonzero(active)
+        if not len(rows):
             continue
         space = game.action_spaces[player]
-        observations = np.asarray([steps[i].observations[player] for i in rows], dtype=float)
-        mask = np.asarray([[a in steps[i].legal_actions[player] for a in space] for i in rows])
-        probabilities = profile(player, observations, space, mask)
-        for row, i in enumerate(rows):
-            actions[i][player] = rngs[i].choices(space, weights=probabilities[row], k=1)[0]
+        observations = step.observations[player][rows].astype(float, copy=False)
+        legal = step.legal_action_masks[player][rows]
+        probabilities = profile(player, observations, space, legal)
+        columns = to_numpy(sample_categorical(probabilities, [rngs[i].random() for i in rows]))
+        actions[player][rows] = np.asarray(space)[columns]
     return actions
 
 
@@ -66,7 +72,7 @@ def rollout(
 
     profile = _as_policy_profile(policy_profile)
     returns = np.zeros((episodes, len(game.players)))
-    rows = {
+    collected = {
         player: {
             "observations": [np.empty((0, *game.observation_spaces[player]), dtype=float)],
             "legal_action_mask": [np.empty((0, len(game.action_spaces[player])), dtype=bool)],
@@ -75,45 +81,41 @@ def rollout(
         for player in game.players if collect_data
     }
     for start in range(0, episodes, batch_size):
-        indices = range(start, min(start + batch_size, episodes))
-        envs = [game.new_env() for _ in indices]
-        steps = [env.reset(seed=derive_seed(seed, "env", i)) for env, i in zip(envs, indices, strict=True)]
-        rngs = [python_generator(derive_seed(seed, "actions", i)) for i in indices]
-        horizons = limits[start:start + len(envs)]
-        for t in range(max(horizons)):
-            active = [i for i, step in enumerate(steps)
-                      if t < horizons[i] and not (step.terminated or step.truncated)]
-            if not active:
-                break
+        stop = min(start + batch_size, episodes)
+        indices = range(start, stop)
+        with closing(game.new_env(batch_size=len(indices))) as env:
+            step = env.reset(seed=[derive_seed(seed, "env", i) for i in indices])
+            rngs = [python_generator(derive_seed(seed, "actions", i)) for i in indices]
+            horizons = limits[start:stop]
+            for t in range(max(horizons)):
+                active = (t < horizons) & ~(step.terminated | step.truncated)
+                if not active.any():
+                    break
 
-            actions = sample_actions(game, profile, [steps[i] for i in active], [rngs[i] for i in active])
-            for player, data in rows.items():
-                acting = [(i, joint[player]) for i, joint in zip(active, actions, strict=True) if player in joint]
-                if not acting:
-                    continue
+                actions = sample_actions(game, profile, step, rngs, mask=active)
+                for player, data in collected.items():
+                    acting = np.flatnonzero(active & step.players_to_act[player])
+                    if not len(acting):
+                        continue
 
-                # Materialize before env.step: environments may reuse mutable observation buffers.
-                data["observations"].append(np.array([steps[i].observations[player] for i, _ in acting], dtype=float))
-                data["actions"].extend(action for _, action in acting)
-                data["legal_action_mask"].append(np.array(
-                    [[a in steps[i].legal_actions[player] for a in game.action_spaces[player]] for i, _ in acting],
-                    dtype=bool
-                ))
-                data["episode_ids"].extend(start + i for i, _ in acting)
-                data["step_ids"].extend([t] * len(acting))
+                    # Indexing with `acting` copies the arrays, so the next step cannot overwrite them.
+                    data["observations"].append(step.observations[player][acting])
+                    data["actions"].extend(actions[player][acting])
+                    data["legal_action_mask"].append(step.legal_action_masks[player][acting])
+                    data["episode_ids"].extend(start + acting)
+                    data["step_ids"].extend([t] * len(acting))
 
-            for i, joint in zip(active, actions, strict=True):
-                steps[i] = envs[i].step(joint)
-                returns[start + i] += [steps[i].rewards[p] for p in game.players]
+                step = env.step(actions, mask=active)
+                returns[start:stop] += np.stack([step.rewards[p] for p in game.players], axis=-1)
 
-        if require_complete and any(not step.terminated or step.truncated for step in steps):
-            raise ValueError(
-                "rollout requires complete episodes to terminate within max_episode_steps; "
-                "environment truncated or max_steps reached"
-            )
+            if require_complete and (not step.terminated.all() or step.truncated.any()):
+                raise ValueError(
+                    "rollout requires complete episodes to terminate within max_episode_steps; "
+                    "environment truncated or max_steps reached"
+                )
 
     datasets = {}
-    for player, data in rows.items():
+    for player, data in collected.items():
         datasets[player] = {
             "observations": np.concatenate(data["observations"]),
             "actions": np.asarray(data["actions"], dtype=int),

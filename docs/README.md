@@ -14,9 +14,11 @@ From the repository root, install the locked docs environment without compiling 
 uv sync --locked --python 3.12 --group docs --group dev --no-default-groups --no-install-project
 uv run --no-sync python .github/scripts/normalize_notebooks.py --check notebooks/*.ipynb
 uv run --no-sync ruff check --no-fix notebooks/*.ipynb
-uv run --no-sync sphinx-build -b html -W --keep-going docs docs/_build/html
+uv run --no-sync sphinx-build -E -b html -W --keep-going docs docs/_build/html
 uv run --no-sync python -m http.server 8000 --bind 127.0.0.1 --directory docs/_build/html
 ```
+
+The `-E` flag rebuilds Sphinx’s environment so code links are regenerated reliably, including examples included from module READMEs.
 
 Open http://127.0.0.1:8000. The configuration imports the Python source from `src/`, so documenting public interfaces does not require the native backend or optional neural-training dependencies.
 
@@ -43,6 +45,13 @@ Examples live directly in Markdown code blocks. After building the site, check l
 
 ```sh
 uv run --no-sync python docs/check.py
+```
+
+Source checks that need no build (notebook navigation and titles, valid Python examples, the citation) run with the
+test suite:
+
+```sh
+uv run pytest tests/tooling/test_docs.py -q
 ```
 
 The documentation workflow runs the base checks and uploads HTML as a build artifact on pull requests. Successful builds on `main` also deploy to GitHub Pages through the `github-pages` environment. Manual runs on `main` can republish the site.
@@ -76,6 +85,8 @@ The normalizer preserves outputs and cell IDs, standardizes kernel/language meta
 - Use notebooks for longer experiments and exploration, but keep docs useful without opening one.
 - Define metric conventions, payoff units, supported cases, and computational limitations.
 - Draw API signatures from the source. Include existing guides instead of maintaining duplicate copies.
+- Write Python examples as valid code with their imports: `sphinx-codeautolink` links the names they use to the API
+  reference, and `_static/api-links.js` previews an entry when a reader hovers its link.
 - Preserve Furo's navigation, search, light/dark controls, and mobile layout.
 - Use ALPI blue, restrained typography, and a custom homepage, and avoid decorative clutter.
 - Keep branding in `_templates/` and `_static/benchmax.css`.

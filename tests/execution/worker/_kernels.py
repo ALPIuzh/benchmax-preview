@@ -88,3 +88,8 @@ def sleep_in_worker(seconds: float) -> int:
 @evaluation_kernel
 def return_array() -> np.ndarray:
     return np.zeros(1)
+
+
+@evaluation_kernel
+def nested_process_identity() -> tuple[int, int]:
+    return os.getpid(), process_identity()

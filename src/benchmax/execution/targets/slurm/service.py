@@ -15,6 +15,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
+from benchmax.execution.artifacts.policies import (
+    ArtifactError,
+    artifact_directory,
+    load_policy,
+    validate_policy_artifact,
+)
 from benchmax.execution.artifacts.results import WorkloadResult, result_from_document
 from benchmax.execution.audit.resources import AuditReport
 from benchmax.execution.specs import EvaluationSpec, WorkloadSpec, _ArtifactMetadata, workload_from_document
@@ -84,7 +90,6 @@ class SlurmJobService:
             return replace(workload, policy=_ArtifactMetadata(path, reference.digest))
 
         if self.target.host is not None:
-            from benchmax.execution.artifacts.policies import ArtifactError, validate_policy_artifact
             from benchmax.execution.targets.slurm.transfer import pack_policy
 
             limit = self.target.transfer_limit_bytes
@@ -146,6 +151,7 @@ class SlurmJobService:
 
         if operation in {"submit", "audit"}:
             from benchmax.execution.targets.slurm.bridge import package_fingerprint
+
             request["source_digest"] = package_fingerprint()
 
         command = self._command(inspection=True) if operation == "inspect" else self._command()
@@ -187,6 +193,10 @@ class SlurmJobService:
                 raise JobSubmissionUnknownError(f"submission outcome unknown for {fields['id']}: {error}",
                                                 job_id=fields["id"])
 
+            if operation == "checkpoints" and str(error).startswith("CheckpointExpiredError:"):
+                from benchmax.execution.jobs.checkpoints import CheckpointExpiredError
+
+                raise CheckpointExpiredError(error)
             raise JobError(f"Slurm {operation} failed: {error}")
 
         if not isinstance(response.get("value"), dict):
@@ -247,10 +257,10 @@ class SlurmJobHandle:
         self._downloaded: _ArtifactMetadata | None = None
         self._refresh_lock = threading.Lock()
 
-    def _refresh(self) -> dict[str, Any]:
+    def _refresh(self, *, force=False) -> dict[str, Any]:
         with self._refresh_lock:
             if (self._snapshot["state"] not in _TERMINAL_STATES
-                    and time.monotonic() - self._checked_at >= self._service.target.poll_seconds):
+                    and (force or time.monotonic() - self._checked_at >= self._service.target.poll_seconds)):
                 self._snapshot = self._service._request("status", id=self.id)
                 self._checked_at = time.monotonic()
 
@@ -260,11 +270,17 @@ class SlurmJobHandle:
     def state(self) -> str:
         return self._refresh()["state"]
 
+    def checkpoints(self, operation, **fields):
+        return self._service._request("checkpoints", id=self.id, action=operation, **fields)
+
     def progress(self) -> dict[str, Any]:
         return self._service._request("progress", id=self.id)
 
+    def resolved_workload(self) -> dict[str, Any] | None:
+        return self._refresh().get("resolved_workload")
+
     def _ready(self) -> dict[str, Any] | None:
-        value = self._refresh()
+        value = self._refresh(force=True)
         if value["state"] in {"failed", "cancelled"}:
             raise JobFailedError(f"job {self.id}: {value.get('error') or value['state']}")
 
@@ -306,7 +322,6 @@ class SlurmJobHandle:
         self._checked_at = float('-inf')
 
     def _download_policy(self, destination: Path | None = None) -> _ArtifactMetadata:
-        from benchmax.execution.artifacts.policies import artifact_directory
         from benchmax.execution.targets.slurm.transfer import unpack_policy
 
         result = result_from_document(self.result())
@@ -331,8 +346,6 @@ class SlurmJobHandle:
         return reference
 
     def load_policy(self, result: WorkloadResult, *, expected_game=None):
-        from benchmax.execution.artifacts.policies import load_policy
-
         reference = self._download_policy()
         if reference.digest != result.policy.digest:
             raise JobError("downloaded policy differs from the completed result")

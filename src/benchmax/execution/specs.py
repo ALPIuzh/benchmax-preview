@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Self, TypeAlias
 
-from benchmax.config import ConfigValue
+from benchmax.config import ConfigValue, ResolvedEntry, _entry_json, is_provider_entry
 from benchmax.seeding import SEED_SCHEME, derive_seed, resolve_seed, validate_seed, validate_seed_scheme
 from benchmax.utils.hashing import _digest_bytes, _is_sha256, _sha256_file
 from benchmax.utils.json import canonical_json
@@ -20,6 +20,8 @@ _REFERENCE_SOURCE_FIELDS = {
     "job-output": {"job_id", "target", "workload_digest"},
     "file": {"uri", "digest"},
     "stored-policy": {"store", "digest", "training"},
+    "checkpoint": {"checkpoint", "location"},
+    "memory": {"identity"},
 }
 
 
@@ -51,6 +53,8 @@ def _reject_loader_controls(value: Any, *, path: str = "overrides") -> None:
 
 
 def _required_fields(document: Mapping[str, Any], *, kind: str, fields: set[str]) -> None:
+    if not isinstance(document, Mapping):
+        raise SpecError(f"{kind} must be an object")
     unknown = sorted(set(document) - fields)
     if unknown:
         raise SpecError(f"unknown {kind} fields: {', '.join(unknown)}")
@@ -64,51 +68,67 @@ def _canonical(document: Mapping[str, Any]) -> bytes:
     return _structural_json(document, label="a workload").encode("utf-8")
 
 
-def _resolve_entry(
-    group: Literal["game", "algorithm"], name: str, overrides: Mapping[str, ConfigValue]
-) -> dict[str, ConfigValue]:
+def _resolve_entry(group: Literal["game", "algorithm", "evaluator"], name: str,
+                   overrides: Mapping[str, ConfigValue]) -> ResolvedEntry:
+    """Snapshot registered defaults and overrides, leaving automatic choices for execution."""
+    from benchmax.registry import _ALGORITHMS, _EVALUATORS, _GAMES
+
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", category=DeprecationWarning)
-
-        if group == "game":
-            from benchmax.registry import _GAMES
-
-            return _GAMES.resolve(name, **overrides).configuration
-
-        from benchmax.registry import _ALGORITHMS
-
-        return _ALGORITHMS.resolve(name, **overrides).configuration
+        registry = {"game": _GAMES, "algorithm": _ALGORITHMS, "evaluator": _EVALUATORS}[group]
+        return registry.resolve(name, **overrides)
 
 
 @dataclass(frozen=True, slots=True, init=False)
 class EntrySpec:
-    """A registered configuration entry and explicit caller overrides."""
+    """A portable configuration record with serialization and compatibility checks.
+
+    Capture a ResolvedEntry directly, or preserve explicit recorded fields unchanged.
+    An unresolved record remains readable but cannot pass execution compatibility checks.
+    """
 
     name: str
     _overrides_json: str = field(repr=False)
     _resolved_json: str | None = field(repr=False)
 
     def __init__(
-        self, name: str, overrides: Mapping[str, ConfigValue] | None = None,
+        self, name: str | ResolvedEntry, overrides: Mapping[str, ConfigValue] | None = None,
         resolved: Mapping[str, ConfigValue] | None = None
     ) -> None:
-        if not isinstance(name, str) or not name:
-            raise SpecError("entry name must be a non-empty string")
+        if isinstance(name, ResolvedEntry):
+            if overrides is not None or resolved is not None:
+                raise SpecError("a ResolvedEntry already contains its overrides and configuration")
 
-        object.__setattr__(self, "name", name)
-        settings = _structural_json(overrides if overrides is not None else {}, label=f"overrides for {name!r}")
+            entry = name
+            name, overrides, resolved = entry.name, entry.overrides, entry.configuration
+            provider, algorithm = resolved.get("provider"), resolved.get("name")
+            if (entry.group == "algorithm" and not is_provider_entry(name)
+                    and isinstance(provider, str) and isinstance(algorithm, str)):
+                qualified = f"{provider}.{algorithm}"
+                if is_provider_entry(qualified):
+                    try:
+                        current = _resolve_entry("algorithm", qualified, overrides).configuration
+                    except (ImportError, ValueError):
+                        current = None
+
+                    if current == resolved:
+                        name = qualified
+
+        try:
+            settings, snapshot = _entry_json(name, overrides, resolved)
+        except (TypeError, ValueError) as error:
+            raise SpecError(str(error)) from error
+
         _reject_loader_controls(json.loads(settings))
+        object.__setattr__(self, "name", name)
         object.__setattr__(self, "_overrides_json", settings)
-        snapshot = None if resolved is None else _structural_json(resolved, label=f"resolved configuration for {name!r}")
         object.__setattr__(self, "_resolved_json", snapshot)
 
     @property
     def overrides(self) -> dict[str, ConfigValue]:
         """Return a detached copy of caller overrides."""
 
-        value = json.loads(self._overrides_json)
-        assert isinstance(value, dict)
-        return value
+        return json.loads(self._overrides_json)
 
     @property
     def resolved(self) -> dict[str, ConfigValue] | None:
@@ -117,31 +137,39 @@ class EntrySpec:
         if self._resolved_json is None:
             return None
 
-        value = json.loads(self._resolved_json)
-        assert isinstance(value, dict)
-        return value
+        return json.loads(self._resolved_json)
 
     @classmethod
     def create(
-        cls, group: Literal["game", "algorithm"], name: str, overrides: Mapping[str, ConfigValue] | None = None
+        cls, group: Literal["game", "algorithm", "evaluator"], name: str, overrides: Mapping[str, ConfigValue] | None = None
     ) -> EntrySpec:
-        settings = dict(overrides or {})
-
         try:
-            resolved = _resolve_entry(group, name, settings)
+            entry = _resolve_entry(group, name, {} if overrides is None else overrides)
         except ImportError:
-            # Audit mode must remain able to describe a missing optional
-            # provider. An allocated attempt rejects unresolved entries.
-            resolved = None
+            # Unresolved requests remain inspectable when a provider is unavailable.
+            return cls(name, overrides)
 
-        return cls(name, settings, resolved)
+        return cls(entry)
 
-    def to_document(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "overrides": self.overrides,
-            "resolved": self.resolved,
-        }
+    def to_document(self, *, effective: bool = False, exclude_settings: tuple[str, ...] = ()) -> dict[str, Any]:
+        """Return a detached record, or only the effective settings for comparison.
+
+        Effective views retain the name and whether settings were resolved.
+        ``exclude_settings`` removes keys inside each settings section; it never removes
+        top-level fields. The complete record remains the default for provenance.
+        """
+        fields = ("overrides", "resolved")
+        if effective:
+            fields = ("overrides",) if self._resolved_json is None else ("resolved",)
+
+        document: dict[str, Any] = {"name": self.name}
+        for section in fields:
+            settings = getattr(self, section)
+            if settings is not None:
+                for key in exclude_settings:
+                    settings.pop(key, None)
+            document[section] = settings
+        return document
 
     @classmethod
     def from_document(cls, document: Any, *, label: str) -> EntrySpec:
@@ -157,11 +185,9 @@ class EntrySpec:
         if resolved is not None and not isinstance(resolved, Mapping):
             raise SpecError(f"{label}.resolved must be an object or null")
 
-        return cls(
-            name=document["name"], overrides=dict(overrides), resolved=dict(resolved) if resolved is not None else None
-        )
+        return cls(name=document["name"], overrides=overrides, resolved=resolved)
 
-    def validate_resolution(self, group: Literal["game", "algorithm"]) -> None:
+    def validate_resolution(self, group: Literal["game", "algorithm", "evaluator"]) -> None:
         """Reject unresolved entries and local configuration drift."""
 
         if self.resolved is None:
@@ -171,7 +197,10 @@ class EntrySpec:
             )
 
         try:
-            current = _resolve_entry(group, self.name, self.overrides)
+            current = _resolve_entry(group, self.name, self.overrides).configuration
+            backend = self.resolved.get("backend")
+            if group == "algorithm" and current.get("backend") == "auto" and backend not in (None, "auto"):
+                current = _resolve_entry(group, self.name, self.overrides | {"backend": backend}).configuration
         except ImportError as error:
             raise SpecError(str(error)) from error
 
@@ -182,8 +211,18 @@ class EntrySpec:
             )
 
 
-def _training_game_entry(game: EntrySpec) -> EntrySpec:
-    """Remove evaluation composition from a training game description."""
+def _effective_game_document(game: EntrySpec) -> dict[str, Any]:
+    """Compare game settings without evaluator composition or redundant overrides."""
+    return game.to_document(effective=True, exclude_settings=("evaluator",))
+
+
+def _policy_game_document(game: EntrySpec) -> dict[str, Any]:
+    """Game identity for policy compatibility, excluding display text and evaluator selection."""
+    return game.to_document(effective=True, exclude_settings=("evaluator", "description"))
+
+
+def _without_evaluator(game: EntrySpec) -> EntrySpec:
+    """Remove an unused default evaluator from a game description."""
 
     overrides = game.overrides
     overrides["evaluator"] = None
@@ -277,6 +316,25 @@ class _ReferenceSpec:
             if (not isinstance(target, Mapping) or not isinstance(target.get("kind"), str)
                     or target["kind"] not in {"local", "slurm", "adapter"}):
                 raise SpecError("job reference requires a target configuration")
+        elif kind == "memory":
+            if output != "policy" or not isinstance(document["identity"], str) or not document["identity"]:
+                raise SpecError("in-memory references require a policy output and a nonempty identity")
+        elif kind == "checkpoint":
+            if output != "policy" or type(document["checkpoint"]) is not int or document["checkpoint"] < 1:
+                raise SpecError("checkpoint reference requires a positive checkpoint ID and a policy output")
+            location = document["location"]
+            if not isinstance(location, Mapping):
+                raise SpecError("checkpoint location must be an object")
+            if set(location) == {"directory"}:
+                directory = location["directory"]
+                if not isinstance(directory, str) or not Path(directory).is_absolute() or "\x00" in directory:
+                    raise SpecError("checkpoint directory must be an absolute path")
+            elif set(location) == {"job"}:
+                producer = _ReferenceSpec.from_document(location["job"])
+                if producer.kind != "job-output" or producer.output != "policy":
+                    raise SpecError("checkpoint producer must be a training job reference")
+            else:
+                raise SpecError("checkpoint location requires directory or job")
         elif kind == "stored-policy":
             from benchmax.storage.reference import _validate_store_document
 
@@ -296,7 +354,7 @@ class _ReferenceSpec:
         object.__setattr__(self, "_document_json", _canonical(document).decode("utf-8"))
 
     @property
-    def kind(self) -> Literal["job-output", "file", "stored-policy"]:
+    def kind(self) -> Literal["job-output", "file", "stored-policy", "checkpoint", "memory"]:
         return self.to_document()["kind"]
 
     @property
@@ -352,7 +410,20 @@ class _ReferenceSpec:
         return cls(document)
 
 
-@dataclass(frozen=True, slots=True)
+class _MonitoringSettings:
+    """Store JSON immutably while exposing detached settings to callers."""
+
+    def __get__(self, instance, owner=None):
+        if instance is None or instance._monitoring_json is None:
+            return None
+        return json.loads(instance._monitoring_json)
+
+    def __set__(self, instance, value):
+        encoded = None if value is None else _structural_json(value, label="monitoring")
+        object.__setattr__(instance, "_monitoring_json", encoded)
+
+
+@dataclass(frozen=True)
 class TrainingSpec:
     """One reproducible neural self-play training workload."""
 
@@ -363,13 +434,28 @@ class TrainingSpec:
     device: str = "auto"
     total_frames: int | None = None
 
+    monitoring: dict[str, Any] | None = _MonitoringSettings()
+    _monitoring_json: str | None = field(init=False, repr=False)
+    steps: int | None = None
+
     kind: Literal["training"] = field(default="training", init=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.game, EntrySpec):
             raise SpecError("training game must be an EntrySpec")
 
-        object.__setattr__(self, "game", _training_game_entry(self.game))
+        from benchmax.training.monitoring_config import validate_monitoring
+
+        try:
+            entry = validate_monitoring(self.monitoring)
+        except (TypeError, ValueError) as error:
+            raise SpecError(str(error)) from error
+        if entry is not None and _effective_game_document(entry) != _effective_game_document(self.game):
+            raise SpecError("monitoring evaluation game differs from the training game")
+        if self.steps is not None and (type(self.steps) is not int or self.steps <= 0):
+            raise SpecError("steps must be a positive integer or null")
+
+        object.__setattr__(self, "game", _without_evaluator(self.game))
 
         if not isinstance(self.algorithm, EntrySpec):
             raise SpecError("training algorithm must be an EntrySpec")
@@ -391,11 +477,15 @@ class TrainingSpec:
         ):
             raise SpecError("total_frames must be a positive integer or null")
 
+    def __hash__(self) -> int:
+        return hash(self.digest)
+
     @classmethod
     def create(
         cls, *, game: str | EntrySpec, algorithm: str | EntrySpec = "mappo", seed: int | None = None,
         device: str = "auto", total_frames: int | None = None, game_overrides: Mapping[str, ConfigValue] | None = None,
-        algorithm_overrides: Mapping[str, ConfigValue] | None = None
+        algorithm_overrides: Mapping[str, ConfigValue] | None = None, steps: int | None = None,
+        monitoring: dict[str, Any] | None = None
     ) -> TrainingSpec:
         if isinstance(game, str):
             game = EntrySpec.create("game", game, game_overrides)
@@ -409,7 +499,7 @@ class TrainingSpec:
 
         return cls(
             game=game, algorithm=algorithm, seed=resolve_seed(seed, purpose="training workload"), device=device,
-            total_frames=total_frames
+            total_frames=total_frames, steps=steps, monitoring=monitoring
         )
 
     @property
@@ -425,17 +515,27 @@ class TrainingSpec:
         """PYTHONHASHSEED an attempt must start with, set before Python launches."""
         return derive_seed(self.seed, "python-hash", scheme=self.seed_scheme)
 
-    def to_document(self) -> dict[str, Any]:
-        return {
+    def to_document(self, *, effective: bool = False, exclude_fields: tuple[str, ...] = ()) -> dict[str, Any]:
+        """Serialize provenance, or compare effective settings without selected workload fields.
+
+        ``exclude_fields`` removes top-level workload fields, not nested settings.
+        Effective game settings ignore evaluators, which do not affect training.
+        Omitted controls remain distinct from explicit values; resolving runtime
+        defaults would change existing workload and selection semantics.
+        """
+        document = {
             "schema_version": _SCHEMA_VERSION,
             "kind": self.kind,
-            "game": self.game.to_document(),
-            "algorithm": self.algorithm.to_document(),
+            "game": _effective_game_document(self.game) if effective else self.game.to_document(),
+            "algorithm": self.algorithm.to_document(effective=effective),
             "seed": self.seed,
             "seed_scheme": self.seed_scheme,
             "device": self.device,
             "total_frames": self.total_frames,
+            **({"monitoring": self.monitoring} if self.monitoring is not None else {}),
+            **({"steps": self.steps} if self.steps is not None else {}),
         }
+        return {key: value for key, value in document.items() if key not in exclude_fields}
 
     @classmethod
     def from_document(cls, document: Mapping[str, Any]) -> TrainingSpec:
@@ -449,12 +549,16 @@ class TrainingSpec:
             "device",
             "total_frames",
         }
-        _required_fields(document, kind="training", fields=fields)
+        if not isinstance(document, Mapping):
+            raise SpecError("training workload must be an object")
+        optional = {"monitoring", "steps"} & set(document)
+        _required_fields(document, kind="training", fields=fields | optional)
         _check_header(document, expected_kind="training")
         return cls(
             game=EntrySpec.from_document(document["game"], label="game"),
             algorithm=EntrySpec.from_document(document["algorithm"], label="algorithm"), seed=document["seed"],
-            seed_scheme=document["seed_scheme"], device=document["device"], total_frames=document["total_frames"]
+            seed_scheme=document["seed_scheme"], device=document["device"], total_frames=document["total_frames"],
+            monitoring=document.get("monitoring"), steps=document.get("steps")
         )
 
 
@@ -465,16 +569,36 @@ class EvaluationSpec:
     game: EntrySpec
     policy: _ArtifactMetadata | _ReferenceSpec
 
+    evaluators: tuple[tuple[str, EntrySpec], ...] | None = None
+    max_workers: int = 1
+
     kind: Literal["evaluation"] = field(default="evaluation", init=False)
 
     def __post_init__(self) -> None:
+        if type(self.max_workers) is not int or self.max_workers < 1:
+            raise SpecError("max_workers must be a positive integer")
+        if self.evaluators is not None:
+            entries = tuple(self.evaluators)
+            if not entries or any(not isinstance(item, tuple) or len(item) != 2 for item in entries):
+                raise SpecError("evaluators must contain named entries")
+            names = [name for name, _ in entries]
+            if any(not isinstance(name, str) or not name.strip() for name in names) or len(set(names)) != len(names):
+                raise SpecError("evaluation labels must be distinct nonempty strings")
+            if any(not isinstance(entry, EntrySpec) for _, entry in entries):
+                raise SpecError("evaluators must contain EntrySpec values")
+            object.__setattr__(self, "evaluators", entries)
         if not isinstance(self.game, EntrySpec):
             raise SpecError("evaluation game must be an EntrySpec")
+        if self.evaluators is not None:
+            # Named evaluations replace the game's default evaluator.
+            object.__setattr__(self, "game", _without_evaluator(self.game))
 
         if not isinstance(self.policy, (_ArtifactMetadata, _ReferenceSpec)):
             raise SpecError("evaluation requires artifact metadata or a policy job-output reference")
 
         if isinstance(self.policy, _ReferenceSpec):
+            if self.policy.kind == "memory":
+                raise SpecError("in-memory references must be saved before entering a portable workload")
             if self.policy.output != "policy":
                 raise SpecError("evaluation requires a policy output")
 
@@ -488,7 +612,8 @@ class EvaluationSpec:
     @classmethod
     def create(
         cls, *, game: str | EntrySpec, policy: str | _ArtifactMetadata | _ReferenceSpec,
-        game_overrides: Mapping[str, ConfigValue] | None = None
+        game_overrides: Mapping[str, ConfigValue] | None = None,
+        evaluators: Mapping[str, str | Mapping[str, ConfigValue]] | None = None, max_workers: int = 1
     ) -> EvaluationSpec:
         if isinstance(game, str):
             game = EntrySpec.create("game", game, game_overrides)
@@ -498,7 +623,11 @@ class EvaluationSpec:
         if isinstance(policy, str):
             policy = _ArtifactMetadata.from_path(policy)
 
-        return cls(game=game, policy=policy)
+        # Evaluator selection helpers build EntrySpec values from this module.
+        from benchmax.evaluation._base import evaluator_entries, validate_evaluations
+
+        validate_evaluations(None, evaluators, max_workers, portable=True)
+        return cls(game=game, policy=policy, evaluators=evaluator_entries(evaluators), max_workers=max_workers)
 
     @property
     def digest(self) -> str:
@@ -515,19 +644,32 @@ class EvaluationSpec:
         return 0
 
     def to_document(self) -> dict[str, Any]:
-        return {
+        document = {
             "schema_version": _SCHEMA_VERSION,
             "kind": self.kind,
             "game": self.game.to_document(),
             "policy": self.policy.to_document(),
         }
+        if self.evaluators is not None:
+            document["evaluators"] = {name: entry.to_document() for name, entry in self.evaluators}
+        if self.max_workers != 1:
+            document["max_workers"] = self.max_workers
+        return document
 
     @classmethod
     def from_document(cls, document: Mapping[str, Any]) -> EvaluationSpec:
         fields = {"schema_version", "kind", "game", "policy"}
-        _required_fields(document, kind="evaluation", fields=fields)
+        _required_fields({key: value for key, value in document.items()
+                          if key not in {"evaluators", "max_workers"}}, kind="evaluation", fields=fields)
+        evaluations = document.get("evaluators")
+        if evaluations is not None and (not isinstance(evaluations, Mapping) or not evaluations):
+            raise SpecError("evaluators must be a nonempty object")
         _check_header(document, expected_kind="evaluation")
         return cls(
+            evaluators=(None if evaluations is None else tuple(
+                (name, EntrySpec.from_document(entry, label=f"evaluators.{name}"))
+                for name, entry in evaluations.items())),
+            max_workers=document.get("max_workers", 1),
             game=EntrySpec.from_document(document["game"], label="game"),
             policy=(_ReferenceSpec.from_document(document["policy"])
                     if isinstance(document["policy"], Mapping) and "kind" in document["policy"]
@@ -540,7 +682,7 @@ WorkloadSpec: TypeAlias = TrainingSpec | EvaluationSpec
 
 def _check_header(document: Mapping[str, Any], *, expected_kind: str) -> None:
     version = document.get("schema_version")
-    if version != _SCHEMA_VERSION:
+    if type(version) is not int or version != _SCHEMA_VERSION:
         raise SpecError(f"unsupported schema_version {version!r}; expected {_SCHEMA_VERSION}")
 
     if document.get("kind") != expected_kind:
@@ -581,6 +723,9 @@ def validate_workload_resolution(workload: WorkloadSpec) -> None:
 
     if isinstance(workload, TrainingSpec):
         workload.algorithm.validate_resolution("algorithm")
+    elif workload.evaluators is not None:
+        for _, entry in workload.evaluators:
+            entry.validate_resolution("evaluator")
 
 
 def load_workload(
@@ -594,7 +739,7 @@ def load_workload(
         document = json.loads(source.read_text(encoding="utf-8"))
     except OSError as error:
         raise SpecError(f"cannot read workload {source}: {error}") from error
-    except json.JSONDecodeError as error:
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise SpecError(f"invalid JSON in workload {source}: {error}") from error
 
     workload = workload_from_document(document)

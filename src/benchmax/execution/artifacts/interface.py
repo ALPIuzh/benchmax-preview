@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from benchmax.execution.artifacts.policies import ArtifactError
-from benchmax.execution.specs import EntrySpec
+from benchmax.execution.specs import EntrySpec, _policy_game_document
 
 if TYPE_CHECKING:
     from benchmax.core import Game, Player
@@ -82,7 +82,9 @@ def _load_policy_game(entry: EntrySpec) -> Game:
     from benchmax.registry import load_game
 
     try:
-        entry.validate_resolution("game")
+        current = EntrySpec.create("game", entry.name, entry.overrides)
+        if entry.resolved is None or _policy_game_document(entry) != _policy_game_document(current):
+            raise ValueError(f"resolved game {entry.name!r} differs from the saved policy")
         overrides = entry.overrides
         overrides["evaluator"] = None
         return load_game(entry.name, **overrides)

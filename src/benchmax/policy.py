@@ -20,12 +20,12 @@ Creating and loading policies
 - **Training:** :doc:`training algorithms </reference/training>` return policy profiles.
 - **User-defined:** pass a batched callable, wrap it with ``PolicyProfile(...)``, or build a tabular profile with
   ``PolicyProfile.from_table(...)``.
-- **Pretrained:** use :doc:`load_expert(game) </reference/experts>`.
-- **Storage:** use :doc:`store.load_policy(...) </reference/storage>` or load a policy reference with
-  ``reference.result()``.
-- **Local files:** load a saved BenchMAX artifact with :doc:`Reference.from_path(path).result()
-  </reference/references>`. For another checkpoint format, load the model with its own library and adapt it to the
-  callable interface.
+- **Pretrained:** use :func:`load_expert(game) <benchmax.experts.load_expert>`.
+- **Storage:** use a store's :meth:`~benchmax.storage.Store.load_policy`, or load a policy reference with
+  :meth:`~benchmax.execution.jobs.reference.Reference.result`.
+- **Local files:** load a saved BenchMAX artifact with
+  :meth:`~benchmax.execution.jobs.reference.Reference.from_path`, then ``result()``. For another checkpoint format,
+  load the model with its own library and adapt it to the callable interface.
 """
 
 from __future__ import annotations
@@ -38,7 +38,10 @@ from os import PathLike
 from typing import TYPE_CHECKING, Protocol, TypeAlias
 
 import numpy as np
+from array_api_compat import array_namespace, device, is_array_api_obj
 
+from benchmax.arrays import accumulation_dtype, to_numpy
+from benchmax.execution.specs import _policy_game_document
 from benchmax.types import Action, ActionSpace, Observation, Player
 
 if TYPE_CHECKING:
@@ -197,98 +200,65 @@ def _validate_batched_distribution(
     floating point, but the supplied policy output and mask are never mutated.
 
     Args:
-        probabilities: Candidate NumPy-compatible numeric probability matrix.
+        probabilities: Numeric probability matrix from NumPy, PyTorch, or JAX.
         action_space: Ordered action IDs corresponding to matrix columns.
         legal_action_mask: Boolean matrix identifying each row's legal actions.
         context: Description included in every validation error.
 
     Returns:
-        The validated probability matrix as a floating-point NumPy array.
+        The validated floating-point matrix on its original backend and device.
 
     Raises:
         InvalidPolicyError: If the candidate matrix violates the batched policy
             contract.
     """
 
-    mask = np.asarray(legal_action_mask)
-    if mask.ndim != 2 or not np.issubdtype(mask.dtype, np.bool_):
-        raise InvalidPolicyError(
-            f"{context} received a legal-action mask that is not a "
-            "two-dimensional boolean array"
-        )
+    try:
+        candidate = probabilities if is_array_api_obj(probabilities) else np.asarray(probabilities)
+        xp = array_namespace(candidate)
+        mask = xp.asarray(legal_action_mask, device=device(candidate))
+    except (TypeError, ValueError) as error:
+        raise InvalidPolicyError(f"{context} must return a two-dimensional numeric array") from error
+
+    if mask.ndim != 2 or not xp.isdtype(mask.dtype, "bool"):
+        raise InvalidPolicyError(f"{context} received a legal-action mask that is not a two-dimensional boolean array")
 
     if mask.shape[1] != len(action_space):
-        raise InvalidPolicyError(
-            f"{context} received legal-action mask shape {mask.shape!r}; "
-            f"expected {len(action_space)} action columns"
-        )
+        raise InvalidPolicyError(f"{context} received legal-action mask shape {mask.shape!r}; "
+                                 f"expected {len(action_space)} action columns")
 
-    try:
-        candidate = np.asarray(probabilities)
-    except (TypeError, ValueError) as error:
-        raise InvalidPolicyError(
-            f"{context} must return a two-dimensional numeric array"
-        ) from error
-
-    if candidate.ndim != 2:
-        raise InvalidPolicyError(
-            f"{context} must return a two-dimensional numeric array; "
-            f"got {candidate.ndim} dimensions"
-        )
-
-    if candidate.dtype.kind not in "iuf":
-        raise InvalidPolicyError(
-            f"{context} must return a two-dimensional numeric array; "
-            f"got dtype {candidate.dtype!r}"
-        )
+    if candidate.ndim != 2 or not xp.isdtype(candidate.dtype, ("integral", "real floating")):
+        raise InvalidPolicyError(f"{context} must return a two-dimensional numeric array; "
+                                 f"got shape {candidate.shape!r} and dtype {candidate.dtype!r}")
 
     if candidate.shape != mask.shape:
-        raise InvalidPolicyError(
-            f"{context} returned shape {candidate.shape!r}; "
-            f"expected {mask.shape!r}"
-        )
+        raise InvalidPolicyError(f"{context} returned shape {candidate.shape!r}; expected {mask.shape!r}")
 
-    values = candidate.astype(float, copy=False)
-    non_finite = np.argwhere(~np.isfinite(values))
+    values = candidate
+    if not xp.isdtype(values.dtype, "real floating"):
+        float_dtype = xp.asarray(0.0, device=device(values)).dtype
+        values = xp.astype(values, float_dtype)
 
-    if non_finite.size:
-        row, column = (int(index) for index in non_finite[0])
-        raise InvalidPolicyError(
-            f"{context} returned a non-finite probability in row {row} "
-            f"for action {action_space[column]!r}: {values[row, column]!r}"
-        )
-
-    negative = np.argwhere(values < 0.0)
-
-    if negative.size:
-        row, column = (int(index) for index in negative[0])
-        raise InvalidPolicyError(
-            f"{context} returned a negative probability in row {row} "
-            f"for action {action_space[column]!r}: {values[row, column]!r}"
-        )
-
-    illegal_nonzero = np.argwhere(~mask & (values != 0.0))
-
-    if illegal_nonzero.size:
-        row, column = (int(index) for index in illegal_nonzero[0])
-        raise InvalidPolicyError(
-            f"{context} returned a nonzero probability for illegal action "
-            f"{action_space[column]!r} in row {row}: {values[row, column]!r}"
-        )
-
-    with np.errstate(over="ignore", invalid="ignore"):
-        totals = np.sum(values, axis=1)
-
-    invalid_totals = np.flatnonzero(
-        ~np.isclose(totals, 1.0, rtol=0.0, atol=_PROBABILITY_TOLERANCE)
+    checks = (
+        (~xp.isfinite(values), "non-finite probability in row {row} for action {action!r}"),
+        (values < 0, "negative probability in row {row} for action {action!r}"),
+        (~mask & (values != 0), "nonzero probability for illegal action {action!r} in row {row}"),
     )
+    # Sum half-precision values in float32 so rounding cannot hide a bad total.
+    totals = xp.sum(values, axis=1, dtype=accumulation_dtype(values))
+    invalid_totals = ~xp.isfinite(totals) | (xp.abs(totals - 1) > _PROBABILITY_TOLERANCE)
+    # Fetch all failure flags in one host transfer.
+    flags = to_numpy(xp.stack([xp.any(invalid) for invalid, _ in checks] + [xp.any(invalid_totals)]))
+    for failed, (invalid, message) in zip(flags[:3], checks, strict=True):
+        if failed:
+            row, column = (int(index) for index in np.argwhere(to_numpy(invalid))[0])
+            detail = message.format(row=row, action=action_space[column])
+            raise InvalidPolicyError(f"{context} returned a {detail}: {float(values[row, column])!r}")
 
-    if invalid_totals.size:
-        row = int(invalid_totals[0])
-        raise InvalidPolicyError(
-            f"{context} probabilities in row {row} must sum to one; "
-            f"got total {float(totals[row])!r}"
-        )
+    if flags[3]:
+        row = int(np.flatnonzero(to_numpy(invalid_totals))[0])
+        raise InvalidPolicyError(f"{context} probabilities in row {row} must sum to one; "
+                                 f"got total {float(totals[row])!r}")
 
     return values
 
@@ -338,6 +308,15 @@ class PolicyProfile:
         self._portable_training: TrainingSpec | None = None
         self._portable_game: EntrySpec | None = None
         self._portable_reference: _ArtifactMetadata | None = None
+        self._portable_lock = threading.Lock()
+
+    def __getstate__(self):
+        """Permit trusted local multiprocessing when the policy implementation is picklable."""
+        with self._portable_lock:
+            return {name: value for name, value in vars(self).items() if name != "_portable_lock"}
+
+    def __setstate__(self, state):
+        vars(self).update(state)
         self._portable_lock = threading.Lock()
 
     @classmethod
@@ -391,13 +370,12 @@ class PolicyProfile:
         from benchmax.execution.artifacts.policies import _PolicySource, write_policy
         from benchmax.execution.jobs.reference import Reference
         from benchmax.execution.jobs.submission import game_entry
-        from benchmax.execution.specs import _training_game_entry
 
         source = self._portable_training
         entry = source.game if source is not None else self._portable_game
         if game is not None:
             requested = game_entry(game)
-            if entry is not None and _training_game_entry(requested) != _training_game_entry(entry):
+            if entry is not None and _policy_game_document(requested) != _policy_game_document(entry):
                 raise ValueError("game differs from the policy's saved or training game")
 
             entry = requested
@@ -436,8 +414,19 @@ class PolicyProfile:
                 Invalid distributions are rejected without normalization or repair.
         """
 
+        probabilities = self.probabilities(player, observations, action_space, legal_action_mask)
+        return _validate_batched_distribution(
+            probabilities, action_space, legal_action_mask, context=f"policy profile for player {player}"
+        )
+
+    def probabilities(self, player, observations, action_space, legal_action_mask):
+        """Return the policy's probabilities without validating them.
+
+        Compiled rollouts use this to avoid host synchronization. Calling the
+        profile validates the output.
+        """
         try:
-            probabilities = self._batched_policy_profile(player, observations, action_space, legal_action_mask)
+            return self._batched_policy_profile(player, observations, action_space, legal_action_mask)
         except TypeError as error:
             # An empty traceback tail means the call itself was rejected on
             # arity, rather than the policy running and raising a TypeError.
@@ -452,10 +441,6 @@ class PolicyProfile:
                 )
 
             raise
-
-        return _validate_batched_distribution(
-            probabilities, action_space, legal_action_mask, context=f"policy profile for player {player}"
-        )
 
     def tabulate(
         self, queries: Mapping[Player, Sequence[tuple[Observation, tuple[Action, ...]]]],
@@ -501,7 +486,8 @@ class PolicyProfile:
                 for action in legal_actions:
                     legal_action_mask[row, columns[action]] = True
 
-            probabilities = self(player, observations, action_space, legal_action_mask)
+            # Convert the batch to NumPy once rather than per entry.
+            probabilities = to_numpy(self(player, observations, action_space, legal_action_mask))
 
             for row, (observation, legal_actions) in enumerate(player_queries):
                 table[(player, observation, legal_actions)] = {
@@ -525,6 +511,7 @@ class PolicyProfile:
         return tabulated_policy_profile
 
 
+#: A wrapped :class:`PolicyProfile` or a plain batched callable; accepted wherever BenchMAX takes a policy.
 PolicyProfileLike: TypeAlias = "PolicyProfile | BatchedCallable"
 
 

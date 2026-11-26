@@ -61,6 +61,25 @@ def test_expert_downloads_only_the_pin_and_reuses_verified_cache_offline(expert_
         assert actual[metric] == pytest.approx(value)
 
 
+def test_expert_accepts_updated_game_description(expert_collection, monkeypatch):
+    from benchmax import config
+
+    read = config._read
+
+    def revised_description(entry, label):
+        settings = read(entry, label)
+        if label == "game/rock_paper_scissors":
+            settings["description"] = "Updated game description"
+        return settings
+
+    monkeypatch.setattr(config, "_read", revised_description)
+    restored = load_expert("rock_paper_scissors", cache_dir=expert_collection.cache)
+    game = expert_collection.game
+    assert game.evaluate(restored)["exploitability"] == pytest.approx(
+        game.evaluate(expert_collection.policy)["exploitability"]
+    )
+
+
 def test_expert_rejects_changed_game_rules_before_downloading_weights(expert_collection):
     c = expert_collection
     different_game = load_game("rock_paper_scissors", max_episode_steps=2)

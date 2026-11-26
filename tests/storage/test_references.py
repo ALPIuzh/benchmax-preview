@@ -40,6 +40,16 @@ def test_named_algorithm_selects_default_configuration_across_seeds(policy_store
         policy_store.load_policy(default.game, algorithm="mappo")
 
 
+@pytest.mark.parametrize("backend", ["auto", "torch"])
+def test_lookup_preserves_recorded_algorithm_defaults(policy_store, tmp_path, backend):
+    spec = TrainingSpec.create(game="rock_paper_scissors", algorithm="mappo", seed=7)
+    recorded = spec.algorithm.resolved | {"backend": backend, "params": {"lr": 0.123}}
+    spec = replace(spec, algorithm=EntrySpec("mappo", {}, recorded))
+    reference = policy_store.publish_policy(write_policy_artifact(tmp_path / "policy", spec), release=_release())
+    assert policy_store.find_policies(spec.game, algorithm="mappo") == ()
+    assert policy_store.find_policies(spec.game, algorithm="mappo", training_config="any") == (reference,)
+
+
 def test_stored_reference_round_trip_and_save_without_model_loading(policy_store, tmp_path, monkeypatch):
     from benchmax.execution.artifacts import policies
 
@@ -101,7 +111,17 @@ def test_stored_policy_reference_works_as_a_job_input(tmp_path, monkeypatch, tin
     assert game.evaluate(saved)["nash_conv"] == pytest.approx(direct["nash_conv"], abs=1e-5)
 
 
-def test_game_and_training_filters_are_independent(policy_store, tmp_path):
+@pytest.mark.parametrize("game, filters, expected", [
+    ("rock_paper_scissors", {}, [0]),
+    ("rock_paper_scissors", {"training_config": "any"}, [0, 1]),
+    ("rock_paper_scissors", {"game_config": "any"}, [0, 2]),
+    ("rock_paper_scissors", {"game_config": "any", "training_config": "any"}, [0, 1, 2, 3]),
+    ("rock_paper_scissors", {"game_config": {"max_episode_steps": 2}, "training_config": {"total_frames": 200}}, [3]),
+    ({"max_episode_steps": 2}, {}, [2]),
+    ("rock_paper_scissors", {"game_config": {"max_episode_steps": 1}}, [0]),
+    ("unregistered", {"game_config": "any", "training_config": "any"}, []),
+])
+def test_game_and_training_filters_are_independent(policy_store, tmp_path, game, filters, expected):
     from benchmax import load_game
 
     default = TrainingSpec.create(game="rock_paper_scissors", algorithm="mappo", seed=7)
@@ -110,27 +130,21 @@ def test_game_and_training_filters_are_independent(policy_store, tmp_path):
              replace(default, game=custom_game, total_frames=200)]
     refs = [policy_store.publish_policy(write_policy_artifact(tmp_path / str(i), spec), release=_release())
             for i, spec in enumerate(specs)]
-    assert policy_store.find_policies("rock_paper_scissors", algorithm="mappo") == (refs[0],)
-    matching = policy_store.find_policies("rock_paper_scissors", algorithm="mappo", training_config="any")
-    assert set(matching) == set(refs[:2])
-    matching = policy_store.find_policies("rock_paper_scissors", algorithm="mappo", game_config="any")
-    assert set(matching) == {refs[0], refs[2]}
-    assert set(policy_store.find_policies("rock_paper_scissors", algorithm="mappo",
-                                          game_config="any", training_config="any")) == set(refs)
-    assert policy_store.find_policies("rock_paper_scissors", algorithm="mappo", game_config={"max_episode_steps": 2},
-                                      training_config={"total_frames": 200}) == (refs[3],)
-    configured_game = load_game("rock_paper_scissors", max_episode_steps=2)
-    assert policy_store.find_policies(configured_game, algorithm="mappo") == (refs[2],)
-    assert policy_store.find_policies("rock_paper_scissors", algorithm="mappo",
-                                      game_config={"max_episode_steps": 1}) == (refs[0],)
-    assert len(policy_store.find_policies("unregistered", game_config="any", training_config="any")) == 0
+    if isinstance(game, dict):
+        game = load_game("rock_paper_scissors", **game)
 
+    matches = policy_store.find_policies(game, algorithm="mappo", **filters)
+    assert set(matches) == {refs[index] for index in expected}
+
+
+def test_configuration_filters_require_named_unconfigured_entries(policy_store):
     with pytest.raises(ValueError, match="require a game name"):
         policy_store.find_policies(game_config={"max_episode_steps": 2})
 
     with pytest.raises(ValueError, match="require an algorithm"):
         policy_store.find_policies(training_config={"total_frames": 200})
 
+    custom_game = EntrySpec.create("game", "rock_paper_scissors", {"max_episode_steps": 2})
     with pytest.raises(TypeError, match="configured game"):
         policy_store.find_policies(custom_game, game_config={"max_episode_steps": 1})
 

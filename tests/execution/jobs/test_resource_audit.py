@@ -24,6 +24,16 @@ assert "torch" not in sys.modules
     assert_python_succeeds(program)
 
 
+@pytest.mark.parametrize("algorithm", ["cfr", "ippo"])
+@pytest.mark.parametrize("device,requirement", [("auto", "unknown"), ("cpu", "none"), ("cuda", "required")])
+def test_generic_accelerator_requirement_depends_only_on_device(algorithm, device, requirement):
+    from benchmax.execution.audit.resources import _accelerator_requirement
+
+    workload = TrainingSpec.create(game="rock_paper_scissors", algorithm=algorithm, seed=7, device=device)
+    actual, _ = _accelerator_requirement(workload)
+    assert actual == requirement
+
+
 def test_training_audit_does_not_require_an_accelerator_for_indexed_cpu() -> None:
     workload = TrainingSpec.create(game="rock_paper_scissors", seed=7, device="cpu:0")
     report = audit_workload(workload, target="local")
@@ -33,7 +43,7 @@ def test_training_audit_does_not_require_an_accelerator_for_indexed_cpu() -> Non
 
 @requires_training
 def test_benchmarl_training_is_sized_from_the_resolved_model_and_batch() -> None:
-    report = audit_workload(TrainingSpec.create(game="phantom_tic_tac_toe", algorithm="mappo", seed=7))
+    report = audit_workload(TrainingSpec.create(game="phantom_tic_tac_toe", algorithm="benchmarl.mappo", seed=7))
 
     assert report.requirements["host_memory"] == "ordinary"
     assert report.estimates["model_parameter_count"] == 435_732
@@ -66,7 +76,7 @@ def test_iql_resource_evidence_counts_q_network_replay_and_off_policy_batches():
 def test_structural_training_audit_flags_a_huge_model_without_allocating_it() -> None:
     report = audit_workload(
         TrainingSpec.create(
-            game="phantom_tic_tac_toe", algorithm="mappo", seed=7,
+            game="phantom_tic_tac_toe", algorithm="benchmarl.mappo", seed=7,
             algorithm_overrides={"params": {"model": {"num_cells": [100_000, 100_000]}}}
         )
     )

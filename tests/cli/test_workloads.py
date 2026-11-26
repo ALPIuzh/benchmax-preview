@@ -32,12 +32,14 @@ def test_train_audit_writes_a_reusable_audited_spec(
 
     monkeypatch.setattr(job_module, "resolve_job_service", lambda target: SimpleNamespace(audit=_report))
 
-    code, out, _ = run_cli(
-        capsys, "train", "--game", "rock_paper_scissors", "--seed", "7", "--audit", "--output", str(output),
-        *(["--json"] if as_json else [])
+    argv = (
+        "train", "--game", "rock_paper_scissors", "--seed", "7", "--audit", "--output", str(output),
+        *(("--json",) if as_json else ()),
     )
+    code, out, _ = run_cli(capsys, *argv)
 
-    document = json.loads(output.read_text(encoding="utf-8"))
+    contents = output.read_text(encoding="utf-8")
+    document = json.loads(contents)
     assert code == 0
     assert document["kind"] == "audit"
     assert document["workload"]["kind"] == "training"
@@ -47,6 +49,11 @@ def test_train_audit_writes_a_reusable_audited_spec(
         assert json.loads(out) == document
     else:
         assert str(output) in out
+
+    code, _, error = run_cli(capsys, *argv)
+    assert code == 1
+    assert f"audit output already exists: {output}" in error
+    assert output.read_text(encoding="utf-8") == contents
 
 
 def test_evaluate_uses_the_same_mode_and_io_flags(

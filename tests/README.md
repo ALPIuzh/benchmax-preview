@@ -15,7 +15,7 @@ Start with the subsystem you are changing. Each test file covers one component. 
 | `integrations/` | OpenSpiel, BenchMARL and native binding boundaries |
 | `storage/` | Policy store contracts, local persistence, Hub SDK and live checks |
 | `cli/` | Discovery, workload commands and job commands |
-| `tooling/` | Read-only notebook checks and normalization examples |
+| `tooling/` | Read-only notebook checks, normalization examples, and documentation source checks |
 | `test_seeding.py` | Seed derivation, entropy rules and independent environment streams |
 | `test_public_api.py` | Supported imports |
 
@@ -28,11 +28,11 @@ uv run --extra training pytest -q
 uv run ruff check src tests
 ```
 
-The base suite includes storage tests and skips tests requiring optional training dependencies. CI checks base Python 3.11/3.12 and training environments and verifies which packages are installed. Native binding/process tests must keep their clean-process isolation, so do not move native imports into global fixtures to save startup time.
+The base install includes storage tests and skips tests that need optional dependencies. CI runs on Python 3.12 with a base install and an optional install that adds the training, JAX, PGX, `stockfish` and tuning dependencies, then runs `uv run --no-sync pytest -q -n 2 --dist loadfile --durations=15`: two pytest-xdist workers, with each file kept on one worker so module fixtures are shared. See [`checks.yml`](../.github/workflows/checks.yml) for the exact sync commands and thread limits. Native binding and subprocess tests need their clean interpreters, so do not move native imports into global fixtures to save startup time.
 
 ## Shared inputs
 
-- `conftest.py`: one lazily trained tiny policy used by artifact and store integration tests. Treat it as read-only. Tests needing independent training (especially reproducibility) train their own policies.
+- `conftest.py`: one lazily trained tiny policy for artifact and store integration tests, built once per pytest worker, with its saved-artifact reference reset before each test. Treat the model as read-only. Tests needing independent training (especially reproducibility) train their own policies.
 - `artifact_helpers.py`: a minimal valid artifact with no training dependencies. Mutations stay visible in the test.
 - `training_helpers.py`: a fresh tiny training configuration on every call.
 - `process_helpers.py`: assertions in a fresh interpreter, with captured diagnostics and explicit timeouts.

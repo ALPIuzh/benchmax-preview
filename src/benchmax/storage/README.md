@@ -1,20 +1,26 @@
 # Policy storage
 
-A store collects policies so they can be published, loaded, and reused. BenchMAX provides `reference_store()` to access the reference collection in the Hugging Face bucket [ALPIuzh/benchmax-preview](https://huggingface.co/buckets/ALPIuzh/benchmax-preview).
+A store collects policies so they can be published, loaded, and reused. `reference_store()` opens the public `ALPIuzh/benchmax-preview` collection configured in [`conf/storage/reference.yaml`](../conf/storage/reference.yaml), with the `BENCHMAX_REFERENCE_BUCKET` environment variable available as an override.
 
 A `Reference` identifies a policy without loading it. See [References](../execution/jobs/reference.py) for loading and saving policies across stores, jobs, and local files.
 
 ## Publish and use a policy
 
 ```python
+from benchmax import load_game
+from benchmax.execution import Job
 from benchmax.storage import HuggingFaceStore, LocalStore
+from benchmax.training import train
 
+game = load_game("rock_paper_scissors")
+policy = train(game, "cfr", iterations=100, seed=7)
 store = LocalStore(".benchmax-data")  # or HuggingFaceStore("user/my-policies")
-reference = store.publish_policy(policy)  # policy returned by train()
+reference = store.publish_policy(policy)
 restored = reference.result()
 local = reference.save(path="saved-policy")
 metrics = game.evaluate(reference)
-job = game.evaluate(reference, submit=True).run()
+job: Job = game.evaluate(reference, submit=True)
+job.run()
 ```
 
 Publication also accepts an artifact path or policy reference. Training records producer versions,
@@ -26,14 +32,16 @@ For terminal browsing, use `benchmax store info` and `benchmax store show`. See 
 
 ## Find policies
 
+Continue with the store and game above. Match the training settings used when publishing the policy:
+
 ```python
-references = store.find_policies(game, algorithm="mappo")
+references = store.find_policies(game, algorithm="cfr", training_config={"iterations": 100})
 seeds = [reference.training.seed for reference in references]
-policy = store.load_policy(game, algorithm="mappo", seed=7)
+policy = store.load_policy(game, algorithm="cfr", seed=7, training_config={"iterations": 100})
 
 # Include every training configuration, or select a specific one.
-all_mappo = store.find_policies(game, algorithm="mappo", training_config="any")
-custom = store.find_policies(game, algorithm="mappo", training_config={"total_frames": 200})
+all_cfr = store.find_policies(game, algorithm="cfr", training_config="any")
+custom = store.find_policies(game, algorithm="cfr", training_config={"iterations": 200})
 ```
 
 `game_config` and `training_config` accept `"default"`, `"any"`, or an overrides mapping:
@@ -62,8 +70,8 @@ references to training jobs create job dependencies.
 ## Reference store
 
 `reference_store()` opens the configured reference collection through the same API as other stores,
-with strict metadata requirements. It defaults to the public `ALPIuzh/benchmax-preview` bucket.
-Set `BENCHMAX_REFERENCE_BUCKET` to override the configured bucket.
+with strict metadata requirements. Its bucket and requirements profile are configured in
+[`conf/storage/reference.yaml`](../conf/storage/reference.yaml). The `BENCHMAX_REFERENCE_BUCKET` environment variable overrides the configured bucket.
 
 ```python
 from benchmax.storage import reference_store

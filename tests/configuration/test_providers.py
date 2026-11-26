@@ -11,7 +11,7 @@ from benchmax.registry import _inspect_entry
 def test_lists_known_providers_and_whether_they_are_installed() -> None:
     providers = list_providers()
 
-    assert set(providers) == {"openspiel", "exp_a_spiel", "benchmarl"}
+    assert set(providers) == {"openspiel", "exp_a_spiel", "benchmarl", "pgx"}
     assert providers["openspiel"] is True
 
 
@@ -59,7 +59,7 @@ def test_missing_transitive_dependency_has_installation_guidance(monkeypatch):
 
     monkeypatch.setattr(Provider, "available", property(lambda self: True))
     monkeypatch.setattr(provider, "available_entries", missing)
-    report = _inspect_entry("algorithm", "mappo")
+    report = _inspect_entry("algorithm", "benchmarl.mappo")
 
     assert not report["available"]
     assert "torchrl" in report["error"] and "benchmax[training]" in report["error"]

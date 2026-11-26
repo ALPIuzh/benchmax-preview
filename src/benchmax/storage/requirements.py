@@ -74,6 +74,7 @@ class PolicyValidation:
         return not self.errors
 
     def raise_for_errors(self) -> None:
+        """Raise one PolicyValidationError listing every error, or return if the policy is valid."""
         if self.errors:
             raise PolicyValidationError(f"policy fails {self.requirements}: " + "; ".join(self.errors))
 

@@ -86,7 +86,8 @@ def test_validate_artifact_follows_training_result_reference(artifact) -> None:
     path, manifest, training = artifact
     result = path.parent / "result.json"
     reference = _ArtifactMetadata(path.name, hashlib.sha256(path.read_bytes()).hexdigest())
-    result.write_text(json.dumps({"kind": "training-result", "policy": reference.to_document()}))
+    result.write_text(json.dumps({"schema_version": 1, "kind": "training-result", "seed": training.seed,
+                                 "workload_digest": training.digest, "policy": reference.to_document()}))
     resolved_path, resolved_manifest, resolved_training = validate_policy_artifact(str(result))
     assert resolved_path == path
     assert resolved_manifest == manifest

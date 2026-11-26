@@ -97,4 +97,3 @@ def show(*, use: StoreLocation = None, game: str | None = None, algorithm: str |
         print("\n".join(table(["policy", "game", "algorithm", "seed", "config"], body, indent="")))
 
     return 0
-

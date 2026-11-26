@@ -40,6 +40,21 @@ who knows OpenSpiel gets from `openspiel.dark_hex` exactly what
 Raw configurations exist to attach things that do not change the underlying
 object, such as an evaluator.
 
+Several short provider entries can also share one file named after the
+provider, such as `game/pgx.yaml`:
+
+```yaml
+connect_four:
+  is_fully_observable: true
+  _fixed_: [is_fully_observable]
+```
+
+This entry behaves like a separate `game/pgx/connect_four.yaml`. The loader
+merges it with the provider defaults and lists it in discovery, and defining
+the same entry in both places is an error. The file must be named after a
+registered provider. A file with its own `_target_`, such as
+`evaluator/exp_a_spiel.yaml`, is still read as a single configuration.
+
 A provider entry needs no file. `load_game("openspiel.leduc_poker")` works
 without `game/openspiel/leduc_poker.yaml`, because the provider supplies the defaults
 and BenchMAX adds nothing.
@@ -55,7 +70,8 @@ name cannot come to mean something else.
 # game/_aliases.yaml
 dark_hex_3x3:
   _extends_: openspiel.dark_hex
-  _fixed_params_: [board_size, num_rows, num_cols]
+  name: dark_hex_3x3
+  _fixed_params_: [board_size, num_rows, num_cols, gameversion]
 ```
 
 `load_game("dark_hex_3x3")` is then `load_game("openspiel.dark_hex")`, except
@@ -117,17 +133,17 @@ ships. Use `_source_` when you are deriving from the library.
 
 An entry may use both, and they layer outermost first: the provider's own
 defaults, then the BenchMAX configuration being extended, then the entry
-itself. That is how a tuned algorithm starts from its library's defaults and
-then picks up settings shared across algorithms:
+itself. That is how a new entry starts from its library's defaults and then
+picks up a tuned configuration BenchMAX ships:
 
 ```yaml
-# algorithm/mappo.yaml
-_source_: benchmarl.mappo    # BenchMARL's own MAPPO
-_extends_: _shared           # settings BenchMAX applies to every algorithm
+# algorithm/mappo_kuhn_poker_long.yaml
+_source_: benchmarl.mappo            # BenchMARL's own MAPPO
+_extends_: presets.mappo_kuhn_poker  # the tuned Kuhn Poker settings
+total_frames: 20000000               # and what is specific to this entry
 _params_:
-  algorithm:                 # and what is specific to this one
-    share_param_critic: true
-    critic_coef: 1.0
+  algorithm:
+    entropy_coef: 0.01
 ```
 
 ### Why `_params_` is separated
@@ -190,10 +206,13 @@ Callers pass overrides as keyword arguments, and they merge rather than replace:
 load_game("abrupt_dark_hex_3x3", params={"board_size": 4})  # refused: frozen
 load_game("openspiel.dark_hex", params={"board_size": 4})   # allowed
 load_game("dark_hex_3x3", evaluator="nash_conv")            # allowed
-train(game, "mappo", params={"experiment": {"lr": 1e-4}})
+train(game, "mappo", params={"lr": 1e-4})                   # allowed
 ```
 
 Because merging recurses, overriding one parameter leaves the others in place.
+`ippo` and `mappo` take BenchMAX's shared PPO settings, which apply on both JAX
+and Torch. BenchMARL's nested `experiment`, `algorithm` and `model` groups
+apply only on Torch, so use them with `benchmarl.mappo` or a preset.
 
 ## Adding a game
 

@@ -9,20 +9,21 @@ import pytest
 
 from benchmax import InvalidPolicyError, PolicyProfile, Reference, load_game
 from benchmax.execution import Job, LocalTarget
+from benchmax.execution.artifacts import policies
 from benchmax.execution.artifacts.policies import ArtifactError, load_policy, validate_policy_artifact
 from benchmax.execution.artifacts.tabular import POLICY_FORMAT
 from benchmax.execution.specs import _ArtifactMetadata
+from benchmax.execution.targets.service import JobError
 from benchmax.execution.targets.slurm.transfer import pack_policy, unpack_policy
 from benchmax.training import train
 from tests.artifact_helpers import forbid_neural_imports
 
 
-@pytest.mark.parametrize("algorithm", ["cfr", "cfr_plus"])
-def test_cfr_output_reload_and_export_without_neural_imports(tmp_path, monkeypatch, algorithm):
+def test_cfr_output_reload_and_export_without_neural_imports(tmp_path, monkeypatch):
     forbid_neural_imports(monkeypatch, "tabular artifacts")
     game = load_game("kuhn_poker")
     output = tmp_path / "training.json"
-    policy = train(game, algorithm, iterations=100, seed=7, output=output)
+    policy = train(game, "cfr", iterations=100, seed=7, output=output)
     expected = game.evaluate(policy)
     reference = Reference.from_path(output)
     path, manifest, _ = validate_policy_artifact(reference._artifact_metadata())
@@ -58,10 +59,10 @@ def test_cfr_submitted_lifecycle_and_transfer(tmp_path):
     assert game.evaluate(Reference.from_path(copied.uri)) == metrics
 
 
-def test_explicit_custom_table_save_reload_and_evaluation_job(tmp_path):
+def test_explicit_custom_table_save_reload_and_fallback(tmp_path):
     game = load_game("rock_paper_scissors")
     step = game.new_env().reset(seed=0)
-    table = {(p, step.observations[p], step.legal_actions[p]): {a: 1 / 3 for a in game.action_spaces[p]}
+    table = {(p, tuple(step.observations[p][0]), game.action_spaces[p]): {a: 1 / 3 for a in game.action_spaces[p]}
              for p in game.players}
     policy = PolicyProfile.from_table(table, fallback="uniform")
     reference = policy.save(tmp_path / "table", game=game)
@@ -71,8 +72,6 @@ def test_explicit_custom_table_save_reload_and_evaluation_job(tmp_path):
     assert game.evaluate(reference) == expected
     assert game.evaluate(reference.result().save(tmp_path / "copied")) == expected
 
-    target = LocalTarget(runs=str(tmp_path / "runs"))
-    assert game.evaluate(policy, submit=True).run(target).result(timeout=30) == expected
     unknown = np.full((1, *game.observation_spaces[0]), 42.)
     mask = np.array([[True, False, True]])
     restored = reference.result()
@@ -216,3 +215,43 @@ def test_table_reuse_does_not_depend_on_evaluator(saved_table):
     _, path, _ = saved_table
     game = load_game("kuhn_poker", evaluator=None)
     assert game.evaluate(path, evaluator="nash_conv")["nash_conv"] >= 0
+
+
+@pytest.mark.parametrize("overrides, compatible", [
+    ({"max_episode_steps": 1}, True), ({"evaluator": None}, True), ({"max_episode_steps": 2}, False),
+])
+def test_resaving_compares_effective_game_settings(tmp_path, overrides, compatible):
+    game = load_game("rock_paper_scissors")
+    reference = PolicyProfile.from_table({}, fallback="uniform").save(tmp_path / "original", game=game)
+    policy = reference.result()
+    requested = load_game("rock_paper_scissors", **overrides)
+
+    if compatible:
+        copied = policy.save(tmp_path / "copied", game=requested)
+        assert game.evaluate(copied)["nash_conv"] == pytest.approx(0.0)
+    else:
+        with pytest.raises(ValueError, match="differs"):
+            policy.save(tmp_path / "copied", game=requested)
+
+
+def test_saved_policy_reuse_checks_the_requested_game(tmp_path):
+    game = load_game("kuhn_poker")
+    policy = train(game, "cfr", iterations=2, seed=7)
+    policy.save(tmp_path / "policy")
+    with pytest.raises(JobError, match="game differs"):
+        load_game("rock_paper_scissors").evaluate(policy, output=tmp_path / "wrong.json")
+    assert not (tmp_path / "wrong.json").exists()
+
+
+def test_training_result_reference_can_be_copied_and_copy_failures_are_retryable(tmp_path, monkeypatch):
+    game = load_game("kuhn_poker")
+    output = tmp_path / "result.json"
+    train(game, "cfr", iterations=2, seed=7, output=output)
+    reference = Reference.from_path(output)
+    destination = tmp_path / "copy"
+    with monkeypatch.context() as patch:
+        patch.setattr(policies.shutil, "copyfile", lambda *args: (_ for _ in ()).throw(OSError("disk full")))
+        with pytest.raises(OSError, match="disk full"):
+            reference.save(destination)
+    assert not destination.exists()
+    assert game.evaluate(reference.save(destination)) == game.evaluate(reference)

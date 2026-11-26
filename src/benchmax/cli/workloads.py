@@ -11,6 +11,7 @@ from cyclopts import Group, Parameter, ValidationError, validators
 from benchmax.execution.audit.resources import AuditReport
 from benchmax.execution.jobs.job import Job
 from benchmax.execution.specs import EvaluationSpec, SpecError, TrainingSpec, WorkloadSpec, load_workload
+from benchmax.execution.targets.service import JobError
 from benchmax.utils.json import write_document
 
 from ._render import render_value
@@ -135,7 +136,7 @@ def _render_audit(report: AuditReport, *, output: Path | None, as_json: bool) ->
         print(f"- {finding}")
 
     if output is not None:
-        print(f"audited spec written to {output}")
+        print(f"audit report written to {output}")
 
 
 def _format_bytes(value: int) -> str:
@@ -159,7 +160,10 @@ def _handle(spec: WorkloadSpec, options: ExecutionOptions) -> int:
         report = job.audit(options.target)
 
         if options.output is not None:
-            write_document(report, options.output)
+            try:
+                write_document(report, options.output, replace=False)
+            except FileExistsError as error:
+                raise JobError(f"audit output already exists: {options.output}") from error
 
         _render_audit(report, output=options.output, as_json=options.json)
         return 0

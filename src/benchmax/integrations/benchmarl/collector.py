@@ -14,8 +14,8 @@ import torch
 from torchrl.collectors import Collector
 from torchrl.envs import RewardSum
 
-from benchmax._rollout import sample_actions
 from benchmax.integrations.benchmarl.env import _BatchedBenchmaxEnv
+from benchmax.training._inputs import _encode_actor_inputs
 
 
 class _Inference(torch.nn.Module):
@@ -52,10 +52,6 @@ class _PPOCollector(Collector):
             return
         self._players = tuple(self._base._players)
         self._groups = self._base._groups
-        self._actions = self._base._game.action_spaces
-        self._action_indices = {
-            player: {action: i for i, action in enumerate(self._actions[player])} for player in self._players
-        }
         self._networks = []
         for actor in self.policy:
             model = actor[0]
@@ -83,35 +79,31 @@ class _PPOCollector(Collector):
                 )
             self._networks.append((group, inference))
 
-    def _encode_row(self, arrays, row, step, *, reward=False):
+    def _encode_batch(self, arrays, step, *, rows=slice(None), reward=False):
         for player in self._players:
             group = self._groups[player]
-            observation = arrays[group, "observation"][row, 0]
-            mask = arrays[group, "action_mask"][row, 0]
-            observation.fill(0)
-            mask.fill(False)
-            if player in step.players_to_act:
-                values = step.observations[player]
-                if len(values) != len(observation) - 1:
-                    raise ValueError(f"observation for player {player} has unexpected length {len(values)}")
-                observation[:-1] = values
-                observation[-1] = 1
-                for action in step.legal_actions[player]:
-                    index = self._action_indices[player].get(action)
-                    if index is not None:
-                        mask[index] = True
-            else:
-                mask[0] = True
+            values = np.asarray(step.observations[player]).reshape(self._base._num_envs, -1)
+            observation = arrays[group, "observation"][:, 0]
+            if values.shape[1] != observation.shape[1] - 1:
+                raise ValueError(f"observation for player {player} has unexpected width {values.shape[1]}")
+
+            inputs, legal = _encode_actor_inputs(
+                values[rows], step.players_to_act[player][rows], step.legal_action_masks[player][rows]
+            )
+            observation[rows] = inputs
+            arrays[group, "action_mask"][rows, 0] = legal
             if reward:
-                arrays[group, "reward"][row, 0, 0] = step.rewards.get(player, 0.0)
-        arrays["done"][row, 0] = step.terminated or step.truncated
-        arrays["terminated"][row, 0] = step.terminated
-        arrays["truncated"][row, 0] = step.truncated
+                arrays[group, "reward"][rows, 0, 0] = step.rewards[player][rows]
+
+        arrays["done"][rows, 0] = (step.terminated | step.truncated)[rows]
+        arrays["terminated"][rows, 0] = step.terminated[rows]
+        arrays["truncated"][rows, 0] = step.truncated[rows]
         if self._base._use_state:
-            state = self._base._envs[row].state()
-            if len(state) != arrays["state"].shape[-1]:
-                raise ValueError(f"global state has unexpected length {len(state)}")
-            arrays["state"][row] = state
+            state = np.asarray(self._base._env.state()).reshape(self._base._num_envs, -1)
+            if state.shape[1] != arrays["state"].shape[-1]:
+                raise ValueError(f"global state has unexpected width {state.shape[1]}")
+
+            arrays["state"][rows] = state[rows]
 
     @torch.no_grad()
     def rollout(self):
@@ -141,23 +133,14 @@ class _PPOCollector(Collector):
                 current[group, "logits"][t].copy_(logits)
                 current[group, "action"][t].copy_(action)
                 current[group, "log_prob"][t].copy_(log_prob)
-                action_columns[group] = action[:, 0].tolist()
+                action_columns[group] = action[:, 0].numpy()
             nxt = {key: value[t] for key, value in next_arrays.items()}
-            opponent_actions = (
-                sample_actions(
-                    base._game, base._opponents, base._time_steps, base._opponent_rngs,
-                    players=base._opponent_players,
-                ) if base._opponents is not None else [{} for _ in base._time_steps]
-            )
-            for row, step in enumerate(base._time_steps):
-                actions = opponent_actions[row]
-                actions.update({
-                    player: self._actions[player][action_columns[self._groups[player]][row]]
-                    for player in step.players_to_act if player in self._groups
-                })
-                step = base._envs[row].step(actions)
-                base._time_steps[row] = step
-                self._encode_row(nxt, row, step, reward=True)
+            actions = base._opponent_actions()
+            actions.update({
+                player: base._action_values[player][action_columns[self._groups[player]]] for player in self._players
+            })
+            base._time_step = base._env.step(actions)
+            self._encode_batch(nxt, base._time_step, reward=True)
             for group in self._groups.values():
                 nxt[group, "episode_reward"][:] = arrays[group, "episode_reward"][t] + nxt[group, "reward"]
             if t + 1 < self.frames_per_batch:
@@ -179,12 +162,10 @@ class _PPOCollector(Collector):
                 carry["collector", "traj_ids"][rows] = self._traj_pool.get_traj_and_increment(
                     len(rows), device="cpu"
                 ).numpy()
-            for row in rows:
-                step = base._envs[row].reset(seed=base._pending_seeds[row])
-                base._pending_seeds[row] = None
-                base._time_steps[row] = step
-                self._encode_row(carry, row, step)
+                base._time_step = base._env.reset(seed=base._pending_seed, mask=nxt["done"][:, 0])
+                base._pending_seed = None
+                self._encode_batch(carry, base._time_step, rows=rows)
                 for group in self._groups.values():
-                    carry[group, "episode_reward"][row] = 0
+                    carry[group, "episode_reward"][rows] = 0
         self._carrier = last
         return data.transpose(0, 1)

@@ -13,19 +13,27 @@ import torch
 from benchmarl.environments import TaskClass
 from benchmarl.experiment import Experiment
 from benchmarl.experiment.callback import Callback
+from benchmarl.models.common import Model
 from tensordict import TensorDict
 from torchrl.data import Binary, Categorical, Composite, Unbounded
-from torchrl.envs import EnvBase
+from torchrl.envs import EnvBase, ExplorationType, StepCounter, set_exploration_type
 
 from benchmax._rollout import sample_actions
 from benchmax.core import ActionSpace, Game, Player, TimeStep
 from benchmax.execution.artifacts.interface import _PolicyInterface
+from benchmax.integrations.benchmarl.task import BenchMARLTaskGame, _group_spaces
 from benchmax.policy import PolicyProfile
 from benchmax.seeding import derive_seed, python_generator
+from benchmax.training._inputs import _encode_actor_inputs
 
 
 def _group_name(player: Player) -> str:
     return f"player_{player}"
+
+
+def _observation_sizes(game: Game) -> dict[Player, int]:
+    """Flattened observation width per player, as the specs declare it."""
+    return {player: math.prod(game.observation_spaces[player]) for player in game.players}
 
 
 def _make_scalar_specs(
@@ -35,9 +43,11 @@ def _make_scalar_specs(
     action_specs: dict[str, Composite] = {}
     reward_specs: dict[str, Composite] = {}
 
+    observation_sizes = _observation_sizes(game)
+
     for player in game.players if players is None else players:
         group = _group_name(player)
-        observation_size = math.prod(game.observation_spaces[player])
+        observation_size = observation_sizes[player]
         action_count = len(game.action_spaces[player])
         group_shape = torch.Size((1,))
         observation_specs[group] = Composite(
@@ -99,41 +109,20 @@ class _BatchedBenchmaxEnv(EnvBase):
         self._opponent_players = tuple(p for p in game.players if p not in self._players)
         self._opponent_rngs = []
         self._num_envs = num_envs
-        self._envs = [self._game.new_env() for _ in range(num_envs)]
-        self._time_steps: list[TimeStep | None] = [None] * num_envs
-        self._pending_seeds: list[int | None] = [None] * num_envs
+        self._time_step: TimeStep | None = None
+        self._pending_seed: int | None = None
         self._use_state = use_state
         if use_state and self._game.state_space is None:
             raise ValueError(f"{game.name!r} does not expose global training state")
 
-        self._groups = {
-            player: _group_name(player) for player in self._players
+        self._groups = {player: _group_name(player) for player in self._players}
+        self._observation_sizes = _observation_sizes(self._game)
+        self._action_counts = {player: len(self._game.action_spaces[player]) for player in self._players}
+        self._action_values = {
+            player: np.asarray(self._game.action_spaces[player], dtype=int) for player in self._players
         }
-        self._observation_sizes = {
-            player: math.prod(self._game.observation_spaces[player])
-            for player in self._players
-        }
-        self._action_counts = {
-            player: len(self._game.action_spaces[player])
-            for player in self._players
-        }
-        self._state_size = (
-            math.prod(self._game.state_space)
-            if self._game.state_space is not None
-            else None
-        )
+        self._state_size = math.prod(self._game.state_space) if self._game.state_space is not None else None
         self.group_map = {group: [group] for group in self._groups.values()}
-        self._inactive_observations = {
-            player: (0.0,) * self._observation_sizes[player] + (0.0,)
-            for player in self._players
-        }
-        self._inactive_masks = {
-            player: tuple(
-                index == 0 for index in range(self._action_counts[player])
-            )
-            for player in self._players
-        }
-
         scalar_specs = _make_scalar_specs(
             self._game, device=self.device, use_state=self._use_state, players=self._players,
         )
@@ -142,14 +131,19 @@ class _BatchedBenchmaxEnv(EnvBase):
         self.reward_spec = scalar_specs[2].expand(num_envs)
         self.done_spec = scalar_specs[3].expand(num_envs)
         self._set_seed(seed)
+        self._env = self._game.new_env(batch_size=num_envs)
+        self.is_closed = False
+
+    def close(self, *, raise_if_closed: bool = True):
+        if not self.is_closed:
+            try:
+                self._env.close()
+            finally:
+                super().close(raise_if_closed=raise_if_closed)
 
     def _set_seed(self, seed: int | None) -> None:
-        if seed is None:
-            self._pending_seeds = [None] * self._num_envs
-            return
-
-        self._pending_seeds = [derive_seed(seed, "benchmarl-environment", row) for row in range(self._num_envs)]
-        if self._opponents is not None:
+        self._pending_seed = seed
+        if seed is not None and self._opponents is not None:
             self._opponent_rngs = [
                 python_generator(derive_seed(seed, "benchmarl-opponents", row)) for row in range(self._num_envs)
             ]
@@ -165,145 +159,89 @@ class _BatchedBenchmaxEnv(EnvBase):
 
     def _reset(self, tensordict: TensorDict | None = None) -> TensorDict:
         reset_mask = self._row_mask(tensordict, "_reset", default=True)
-
-        for row in reset_mask.nonzero(as_tuple=True)[0].tolist():
-            self._time_steps[row] = self._envs[row].reset(
-                seed=self._pending_seeds[row]
-            )
-            self._pending_seeds[row] = None
+        self._time_step = self._env.reset(seed=self._pending_seed, mask=reset_mask.detach().cpu().numpy())
+        self._pending_seed = None
 
         return self._encode_batch(include_rewards=False)
 
     def _step(self, tensordict: TensorDict) -> TensorDict:
-        if any(time_step is None for time_step in self._time_steps):
+        if self._time_step is None:
             raise RuntimeError("reset must be called before step")
 
         step_mask = self._row_mask(tensordict, "_step", default=True)
-        action_columns = {
-            player: tensordict[self._groups[player], "action"]
-            .reshape(self._num_envs)
-            .tolist()
-            for player in self._players
-        }
+        actions = self._opponent_actions(step_mask.detach().cpu().numpy())
 
-        rows = step_mask.nonzero(as_tuple=True)[0].tolist()
-        opponent_actions = (
-            sample_actions(
-                self._game, self._opponents, [self._time_steps[row] for row in rows],
-                [self._opponent_rngs[row] for row in rows], players=self._opponent_players,
-            ) if self._opponents is not None else [{} for _ in rows]
-        )
+        for player in self._players:
+            action_indices = tensordict[self._groups[player], "action"].reshape(self._num_envs).detach().cpu().numpy()
+            if np.any((action_indices < 0) | (action_indices >= self._action_counts[player])):
+                raise ValueError(f"invalid categorical action for player {player}")
 
-        for row, actions in zip(rows, opponent_actions, strict=True):
-            time_step = self._time_steps[row]
-            assert time_step is not None
+            actions[player] = self._action_values[player][action_indices]
 
-            for player in time_step.players_to_act:
-                if player not in self._players:
-                    continue
-                action_index = int(action_columns[player][row])
-                action_space = self._game.action_spaces[player]
-                if not 0 <= action_index < len(action_space):
-                    raise ValueError(
-                        f"invalid categorical action {action_index} "
-                        f"for player {player}"
-                    )
-
-                actions[player] = action_space[action_index]
-
-            self._time_steps[row] = self._envs[row].step(actions)
-
+        self._time_step = self._env.step(actions, mask=step_mask.detach().cpu().numpy())
         return self._encode_batch(include_rewards=True, transition_mask=step_mask)
 
-    def _encode_batch(self, *, include_rewards: bool, transition_mask: torch.Tensor | None = None) -> TensorDict:
-        if any(time_step is None for time_step in self._time_steps):
-            raise RuntimeError("every environment must be reset before encoding")
+    def _opponent_actions(self, mask: np.ndarray | None = None) -> dict[Player, np.ndarray]:
+        if self._opponents is None:
+            return {player: np.zeros(self._num_envs, dtype=int) for player in self._game.players}
 
-        time_steps = [
-            time_step for time_step in self._time_steps if time_step is not None
-        ]
-        stepped = (
-            [True] * self._num_envs
-            if transition_mask is None
-            else transition_mask.tolist()
+        assert self._time_step is not None
+        return sample_actions(
+            self._game, self._opponents, self._time_step, self._opponent_rngs,
+            players=self._opponent_players, mask=mask,
         )
+
+    def _encode_batch(self, *, include_rewards: bool, transition_mask: torch.Tensor | None = None) -> TensorDict:
+        if self._time_step is None:
+            raise RuntimeError("the environment must be reset before encoding")
+
+        time_step = self._time_step
+        stepped = np.ones(self._num_envs, dtype=bool) if transition_mask is None else transition_mask.cpu().numpy()
         fields: dict[str, Any] = {}
 
         for player in self._players:
             group = self._groups[player]
             observation_size = self._observation_sizes[player]
-            observation_rows: list[tuple[float, ...]] = []
-            mask_rows: list[tuple[bool, ...]] = []
+            observations = np.asarray(time_step.observations[player], dtype=np.float32).reshape(self._num_envs, -1)
+            if observations.shape[1] != observation_size:
+                raise ValueError(
+                    f"observations for player {player} have width {observations.shape[1]}; expected {observation_size}"
+                )
 
-            for time_step in time_steps:
-                if player in time_step.players_to_act:
-                    observation = time_step.observations[player]
-                    if len(observation) != observation_size:
-                        raise ValueError(
-                            f"observation for player {player} has length "
-                            f"{len(observation)}; expected {observation_size}"
-                        )
-
-                    observation_rows.append((*observation, 1.0))
-                    legal = set(time_step.legal_actions[player])
-                    mask_rows.append(
-                        tuple(
-                            action in legal
-                            for action in self._game.action_spaces[player]
-                        )
-                    )
-                else:
-                    observation_rows.append(self._inactive_observations[player])
-                    mask_rows.append(self._inactive_masks[player])
+            active = np.asarray(time_step.players_to_act[player], dtype=bool)
+            observation_rows, mask_rows = _encode_actor_inputs(
+                observations, active, np.asarray(time_step.legal_action_masks[player], dtype=bool))
 
             group_fields: dict[str, torch.Tensor] = {
-                "observation": torch.tensor(observation_rows, dtype=torch.float32, device=self.device).unsqueeze(1),
-                "action_mask": torch.tensor(mask_rows, dtype=torch.bool, device=self.device).unsqueeze(1),
+                "observation": torch.as_tensor(observation_rows, dtype=torch.float32, device=self.device).unsqueeze(1),
+                "action_mask": torch.as_tensor(mask_rows, dtype=torch.bool, device=self.device).unsqueeze(1),
             }
 
             if include_rewards:
-                group_fields["reward"] = torch.tensor(
-                    [
-                        time_step.rewards[player] if stepped[row] else 0.0
-                        for row, time_step in enumerate(time_steps)
-                    ],
-                    dtype=torch.float32,
-                    device=self.device,
-                ).reshape(self._num_envs, 1, 1)
+                rewards = np.where(stepped, time_step.rewards[player], 0.0)
+                group_fields["reward"] = torch.as_tensor(rewards, dtype=torch.float32, device=self.device).reshape(
+                    self._num_envs, 1, 1
+                )
 
             fields[group] = TensorDict(group_fields, batch_size=(*self.batch_size, 1), device=self.device)
 
         fields.update(
             {
-                "done": torch.tensor(
-                    [
-                        time_step.terminated or time_step.truncated
-                        for time_step in time_steps
-                    ],
-                    dtype=torch.bool,
-                    device=self.device,
+                "done": torch.as_tensor(
+                    time_step.terminated | time_step.truncated, dtype=torch.bool, device=self.device
                 ).unsqueeze(-1),
-                "terminated": torch.tensor(
-                    [time_step.terminated for time_step in time_steps], dtype=torch.bool, device=self.device
-                ).unsqueeze(-1),
-                "truncated": torch.tensor(
-                    [time_step.truncated for time_step in time_steps], dtype=torch.bool, device=self.device
-                ).unsqueeze(-1),
+                "terminated": torch.as_tensor(time_step.terminated, dtype=torch.bool, device=self.device).unsqueeze(-1),
+                "truncated": torch.as_tensor(time_step.truncated, dtype=torch.bool, device=self.device).unsqueeze(-1),
             }
         )
 
         if self._use_state:
             assert self._state_size is not None
-            states = [env.state() for env in self._envs]
+            states = np.asarray(self._env.state(), dtype=np.float32).reshape(self._num_envs, -1)
+            if states.shape[1] != self._state_size:
+                raise ValueError(f"global state has width {states.shape[1]}; expected {self._state_size}")
 
-            for state in states:
-                if len(state) != self._state_size:
-                    raise ValueError(
-                        f"global state has length {len(state)}; "
-                        f"expected {self._state_size}"
-                    )
-
-            fields["state"] = torch.tensor(states, dtype=torch.float32, device=self.device)
+            fields["state"] = torch.as_tensor(states, dtype=torch.float32, device=self.device)
 
         return TensorDict(fields, batch_size=self.batch_size, device=self.device)
 
@@ -357,8 +295,6 @@ class _BenchmaxTask(TaskClass):
 
     def get_env_transforms(self, env: EnvBase) -> list:
         if self._response_player is not None and self._game.discount is not None:
-            from torchrl.envs import StepCounter
-
             # Reset continuing trajectories without labeling the cutoff as a
             # terminal state: the critic must bootstrap the discounted tail.
             return [StepCounter(max_steps=self.max_steps(env))]
@@ -446,6 +382,44 @@ class _ResponseCheckpoints(Callback):
         self.select(self.latest, frames)
 
 
+def _policy_slots(experiment, game, players):
+    if not isinstance(game, BenchMARLTaskGame):
+        return {player: (_group_name(player), 0, 1) for player in players}
+
+    slots = {agent: (group, index, len(agents)) for group, agents in experiment.group_map.items()
+             for index, agent in enumerate(agents)}
+    if set(slots) != set(game.benchmarl_agents.values()) or sum(map(len, experiment.group_map.values())) != len(slots):
+        raise ValueError("BenchMAX players must match the task's agent groups")
+
+    slots = {player: slots[game.benchmarl_agents[player]] for player in players}
+    spaces = {group: _group_spaces(experiment.observation_spec[group], experiment.action_spec[group, "action"], len(agents))
+              for group, agents in experiment.group_map.items()}
+    for player, (group, _, _) in slots.items():
+        shape, actions = spaces[group]
+        if shape != game.observation_spaces[player] or len(actions) != len(game.action_spaces[player]):
+            raise ValueError("BenchMAX observation and action spaces must match the native task")
+    return slots
+
+
+def _restore_group_policies(experiment, game, states):
+    if set(states) != set(game.players):
+        raise ValueError("policy artifact players do not match the registered game")
+    loaded = {}
+    for player, (group, _, _) in _policy_slots(experiment, game, game.players).items():
+        state = states[player]
+        if group in loaded:
+            previous = loaded[group]
+            if state.keys() != previous.keys() or any(
+                type(value) is not type(previous[name])
+                or not (torch.equal(value, previous[name]) if isinstance(value, torch.Tensor) else value == previous[name])
+                for name, value in state.items()
+            ):
+                raise ValueError(f"policy artifact has conflicting states for group {group!r}")
+        else:
+            experiment.group_policies[group].load_state_dict(state, strict=True)
+            loaded[group] = state
+
+
 class _BenchMARLPolicyProfile:
     """Frozen batched policy profile backed by trained Torch modules."""
 
@@ -458,10 +432,18 @@ class _BenchMARLPolicyProfile:
         }
         self._actions = {p: game.action_spaces[p] for p in self._players}
         self._interface = _PolicyInterface.from_game(game, self._players)
+        self._native = isinstance(game, BenchMARLTaskGame)
+        self._slots = _policy_slots(experiment, game, self._players)
         self._policies = {
-            player: copy.deepcopy(experiment.group_policies[_group_name(player)]).to("cpu").eval()
-            for player in self._players
+            group: copy.deepcopy(experiment.group_policies[group]).to("cpu").eval()
+            for group in dict.fromkeys(group for group, _, _ in self._slots.values())
         }
+        if self._native:
+            for group, policy in self._policies.items():
+                if (set(policy.in_keys) - {(group, "observation"), (group, "action_mask")}
+                        or any(isinstance(model, Model) and (model.centralised or not model.input_has_agent_dim)
+                               for model in policy.modules())):
+                    raise ValueError(f"native policy group {group!r} must act from each agent's own observations")
 
     def _state_dicts(self) -> dict[Player, dict[str, Any]]:
         """Return CPU state for BenchMAX's safe artifact writer.
@@ -474,18 +456,16 @@ class _BenchMARLPolicyProfile:
 
         return {
             player: {
-                name: value.detach().cpu()
-                if isinstance(value, torch.Tensor)
-                else copy.deepcopy(value)
-                for name, value in policy.state_dict().items()
+                name: value.detach().cpu() if isinstance(value, torch.Tensor) else copy.deepcopy(value)
+                for name, value in self._policies[group].state_dict().items()
             }
-            for player, policy in self._policies.items()
+            for player, (group, _, _) in self._slots.items()
         }
 
     def __call__(
         self, player: Player, observations: np.ndarray, action_space: ActionSpace, legal_action_mask: np.ndarray, /
     ) -> np.ndarray:
-        if player not in self._policies:
+        if player not in self._slots:
             raise ValueError(f"unknown player {player}")
 
         observation_values = np.asarray(observations)
@@ -508,47 +488,52 @@ class _BenchMARLPolicyProfile:
 
         actions = self._actions[player]
         if tuple(action_space) != actions:
-            raise ValueError(
-                f"action space for player {player} is {tuple(action_space)!r}; "
-                f"expected {actions!r}"
-            )
+            raise ValueError(f"action space for player {player} is {tuple(action_space)!r}; expected {actions!r}")
 
         mask = np.asarray(legal_action_mask)
         expected_mask_shape = (batch_size, len(actions))
         if mask.shape != expected_mask_shape or not np.issubdtype(mask.dtype, np.bool_):
             raise ValueError(
-                f"legal-action mask for player {player} must be a boolean array "
-                f"with shape {expected_mask_shape!r}"
+                f"legal-action mask for player {player} must be a boolean array with shape {expected_mask_shape!r}"
             )
 
-        group = _group_name(player)
+        group, index, size = self._slots[player]
         observation_tensor = torch.as_tensor(
             observation_values, dtype=torch.float32
         ).reshape(batch_size, self._observation_sizes[player])
-        encoded_observations = torch.cat(
-            (observation_tensor, torch.ones((batch_size, 1), dtype=torch.float32)), dim=-1
-        ).unsqueeze(1)
-        action_mask = torch.as_tensor(mask, dtype=torch.bool).unsqueeze(1)
+        action_mask = torch.as_tensor(mask, dtype=torch.bool)
+        if not self._native:
+            observation_tensor, action_mask = _encode_actor_inputs(
+                observation_tensor, torch.ones(batch_size, dtype=torch.bool), action_mask)
         tensordict = TensorDict(
             {
                 group: TensorDict(
                     {
-                        "observation": encoded_observations,
-                        "action_mask": action_mask,
+                        "observation": observation_tensor.unsqueeze(1).expand(-1, size, -1),
+                        "action_mask": action_mask.unsqueeze(1).expand(-1, size, -1),
                     },
-                    batch_size=(batch_size, 1),
+                    batch_size=(batch_size, size),
                 )
             },
             batch_size=(batch_size,),
         )
 
         with torch.inference_mode():
-            policy = self._policies[player]
+            policy = self._policies[group]
+            if self._native:
+                # The group axis selects an agent's weights without mixing observations.
+                if (group, "action_value") in policy.out_keys:
+                    with set_exploration_type(ExplorationType.DETERMINISTIC):
+                        values = policy(tensordict)[group, "action_value"][:, index]
+                    action = values.masked_fill(~action_mask, -torch.inf).argmax(-1)
+                    return torch.nn.functional.one_hot(action, len(actions)).numpy()
+                if not callable(getattr(policy, "get_dist", None)):
+                    raise ValueError(f"native policy group {group!r} must expose a categorical distribution or action values")
+                logits = policy.get_dist(tensordict).logits[:, index]
+                return logits.masked_fill(~action_mask, -torch.inf).softmax(-1).numpy()
             if hasattr(policy, "get_dist"):
                 probabilities = policy.get_dist(tensordict).probs
             else:
-                from torchrl.envs import ExplorationType, set_exploration_type
-
                 with set_exploration_type(ExplorationType.DETERMINISTIC):
                     action = policy(tensordict)[group, "action"]
                 probabilities = torch.nn.functional.one_hot(action, len(actions)).to(torch.float32)

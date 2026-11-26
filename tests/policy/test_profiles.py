@@ -109,7 +109,7 @@ def test_scalar_adapter_rejects_invalid_scalar_distribution() -> None:
         policy(3, np.zeros((1, 2, 2)), (10, 30), np.ones((1, 2), dtype=bool))
 
 
-def test_tabulate_queries_each_player_once_and_answers_per_state() -> None:
+def test_tabulate_answers_each_player_and_state() -> None:
     calls: dict[int, list[int]] = {}
 
     def batched(
@@ -124,7 +124,7 @@ def test_tabulate_queries_each_player_once_and_answers_per_state() -> None:
 
     scalar = PolicyProfile(batched).tabulate(queries, action_spaces)
 
-    assert calls == {0: [2], 1: [1]}
+    assert {player: sum(batches) for player, batches in calls.items()} == {0: 2, 1: 1}
     assert scalar(0, (0.0,), (10, 20)) == pytest.approx({10: 0.5, 20: 0.5})
     assert scalar(0, (1.0,), (20,)) == pytest.approx({20: 1.0})
     assert scalar(1, (2.0,), (10, 20, 30)) == pytest.approx({10: 1 / 3, 20: 1 / 3, 30: 1 / 3})

@@ -24,8 +24,9 @@ def test_benchmarl_adapter_matches_torchrl_specs(game_name: str) -> None:
     env.close()
 
 
-def test_benchmarl_adapter_uses_passed_game_configuration() -> None:
+def test_benchmarl_adapter_uses_passed_game_configuration(track_environments) -> None:
     game = load_game("rock_paper_scissors")
+    opened = track_environments(game)
     game.name = "configured_rock_paper_scissors"
     game.action_spaces = {player: (2, 1, 0) for player in game.players}
     env = _BatchedBenchmaxEnv(game, num_envs=1, seed=7, device="cpu")
@@ -39,6 +40,8 @@ def test_benchmarl_adapter_uses_passed_game_configuration() -> None:
     assert result["next", "player_0", "reward"].item() == 1.0
     assert result["next", "player_1", "reward"].item() == -1.0
     env.close()
+    env.close(raise_if_closed=False)
+    assert [inner.close.call_count for inner in opened] == [1]
 
 
 def test_benchmarl_task_creates_one_batched_environment() -> None:
@@ -49,7 +52,7 @@ def test_benchmarl_task_creates_one_batched_environment() -> None:
 
     assert isinstance(env, _BatchedBenchmaxEnv)
     assert env.batch_size == (3,)
-    assert len(env._envs) == 3
+    assert env._env.batch_size == 3
     assert tensordict.batch_size == (3,)
     assert tensordict["player_0"].batch_size == (3, 1)
     assert tensordict["player_0", "observation"].shape == (3, 1, 12)
@@ -67,8 +70,6 @@ def test_batched_environment_seeds_rows_reproducibly() -> None:
 
     first.set_seed(7)
     second.set_seed(7)
-    assert first._pending_seeds == second._pending_seeds
-    assert len(set(first._pending_seeds)) == 8
 
     first_reset = first.reset()
     second_reset = second.reset()
@@ -83,7 +84,7 @@ def test_batched_environment_seeds_rows_reproducibly() -> None:
 def test_batched_environment_honors_partial_step_and_reset() -> None:
     env = _BatchedBenchmaxEnv(load_game("kuhn_poker"), num_envs=2, seed=7, device="cpu")
     tensordict = env.reset()
-    before_step = tuple(env._time_steps)
+    before_step = env._env.state().copy()
 
     for player in env._game.players:
         tensordict[f"player_{player}", "action"] = torch.zeros((2, 1), dtype=torch.int64)
@@ -92,23 +93,18 @@ def test_batched_environment_honors_partial_step_and_reset() -> None:
 
     stepped = env.step(tensordict)
 
-    assert env._time_steps[0] is not before_step[0]
-    assert env._time_steps[1] is before_step[1]
+    np.testing.assert_array_equal(env._env.state()[1], before_step[1])
     torch.testing.assert_close(stepped["next", "player_0", "observation"][1], tensordict["player_0", "observation"][1])
     assert stepped["next", "player_0", "reward"][1].item() == 0.0
 
-    saved_step = {
-        key: value.clone()
-        for key, value in stepped["next"].items(include_nested=True, leaves_only=True)
-    }
+    saved_step = {key: value.clone() for key, value in stepped["next"].items(include_nested=True, leaves_only=True)}
     reset_input = stepped["next"].clone()
     reset_input["_reset"] = torch.tensor([[True], [False]])
-    before_reset = tuple(env._time_steps)
+    before_reset = env._env.state().copy()
 
     reset = env.reset(reset_input)
 
-    assert env._time_steps[0] is not before_reset[0]
-    assert env._time_steps[1] is before_reset[1]
+    np.testing.assert_array_equal(env._env.state()[1], before_reset[1])
     assert not reset["done"][0].item()
 
     for key, expected in saved_step.items():
@@ -151,9 +147,7 @@ class _FakeExperiment:
         }
 
 
-def test_exported_profile_supports_exp_a_spiel_batched_evaluation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_exported_profile_supports_exp_a_spiel_batched_evaluation(monkeypatch: pytest.MonkeyPatch) -> None:
     rows = 3
 
     class FakeEvaluator:

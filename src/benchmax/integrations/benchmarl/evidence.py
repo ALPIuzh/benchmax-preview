@@ -26,14 +26,15 @@ def _structural_measurements(spec: TrainingSpec) -> dict[str, int | str]:
     import torch
     from benchmarl.algorithms import IppoConfig, IqlConfig, MappoConfig
 
-    from benchmax.integrations.benchmarl.training import load_benchmarl_training_function
+    from benchmax.integrations.benchmarl.training import _benchmarl_settings
     from benchmax.registry import load_game
 
-    training_function = load_benchmarl_training_function(spec)
-    algorithm = training_function.algorithm
+    game = load_game(spec.game.name, **spec.game.overrides)
+    settings = _benchmarl_settings(spec, game=game)
+    algorithm = settings.algorithm
     if type(algorithm) not in (IppoConfig, MappoConfig, IqlConfig):
         raise ValueError("parameter formula supports IPPO, MAPPO, and IQL")
-    model = training_function.model
+    model = settings.model
     if model.layer_class is not torch.nn.Linear or model.norm_class is not None:
         raise ValueError("parameter formula only supports linear MLPs without norms")
 
@@ -41,13 +42,12 @@ def _structural_measurements(spec: TrainingSpec) -> dict[str, int | str]:
     if any(True for _ in activation.parameters()):
         raise ValueError("parameter formula requires a stateless activation")
 
-    game = load_game(spec.game.name, **spec.game.overrides)
     hidden = tuple(int(width) for width in model.num_cells)
     actor_parameters = sum(
         _linear_mlp_parameters(math.prod(game.observation_spaces[player]) + 1, hidden, len(game.action_spaces[player]))
         for player in game.players
     )
-    centralized = training_function.algorithm.has_centralized_critic()
+    centralized = settings.algorithm.has_centralized_critic()
     critic_parameters = sum(
         _linear_mlp_parameters(
             math.prod(game.state_space)
@@ -73,7 +73,7 @@ def _structural_measurements(spec: TrainingSpec) -> dict[str, int | str]:
         frame_bytes += math.prod(game.state_space) * 4
 
     frame_bytes += 3
-    config = training_function.experiment
+    config = settings.experiment
     frames_per_batch = int(config.collected_frames_per_batch(algorithm.on_policy()))
     batch_lower_bound = frame_bytes * frames_per_batch
     # Parameters, gradients, and Adam's two moment tensors, plus two batch-sized
@@ -83,7 +83,7 @@ def _structural_measurements(spec: TrainingSpec) -> dict[str, int | str]:
         collected_batch_frames = -(-frames_per_batch // config.off_policy_n_envs_per_worker) * config.off_policy_n_envs_per_worker
         replay_frames = min(
             config.off_policy_memory_size,
-            -(-training_function.total_frames // collected_batch_frames) * collected_batch_frames,
+            -(-settings.total_frames // collected_batch_frames) * collected_batch_frames,
         )
         replay_frame_bytes = sum(
             2 * ((math.prod(game.observation_spaces[player]) + 1) * 4 + len(game.action_spaces[player]))

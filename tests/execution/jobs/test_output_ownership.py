@@ -1,16 +1,26 @@
 from __future__ import annotations
 
 import json
+import shutil
 import threading
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from benchmax.execution.artifacts.results import WorkloadResult
+from benchmax.execution.jobs import workload as workload_module
 from benchmax.execution.specs import TrainingSpec
+from benchmax.execution.targets import service as durable
 from benchmax.execution.targets.local import LocalJobService
 from benchmax.execution.targets.local import service as execution_local
+from benchmax.execution.targets.local.attempt import run_local_attempt
 from benchmax.execution.targets.service import JobError, JobFailedError
-from tests.execution.jobs._helpers import _execute, _result
+from benchmax.execution.targets.slurm import bridge
+from benchmax.utils.hashing import _sha256_file
+from benchmax.utils.json import write_document
+from tests.execution.jobs._helpers import _execute, _result, evaluation
 
 
 def test_invalid_persisted_spec_releases_its_output_reservation(local_service, tmp_path: Path) -> None:
@@ -181,3 +191,84 @@ def test_success_publishes_once_and_releases_its_reservation(local_service, tmp_
 
     assert json.loads(output.read_text())["kind"] == "training-result"
     assert not any((tmp_path / "runs" / ".output-reservations").iterdir())
+
+
+@pytest.fixture(params=["local", "slurm"])
+def attempt(request, tmp_path, monkeypatch):
+    local = request.param == "local"
+    remote = None if local else request.getfixturevalue("scheduler")
+    service = LocalJobService(tmp_path / "local", launcher=lambda *args: None) if local else remote.service
+    spec = evaluation()
+    output = tmp_path / "published.json"
+    handle = service.submit(spec, output=str(output))
+    run = handle.run_directory if local else Path(remote.target.runs) / handle.id
+    execute = partial(run_local_attempt, handle.id, runs=run.parent) if local else partial(bridge.run_attempt, run)
+    result = WorkloadResult.evaluation(spec.digest, {"score": 1.0})
+    monkeypatch.setenv("SLURM_JOB_ID", "123")
+    monkeypatch.setattr(workload_module, "execute_workload", lambda *args, **kwargs: result)
+    return SimpleNamespace(run=run, output=output, execute=execute, result=result)
+
+
+def test_cleanup_failure_preserves_published_success(attempt, monkeypatch, caplog):
+    def fail(*args):
+        raise OSError("reservation filesystem unavailable")
+
+    monkeypatch.setattr(durable, "_release_output_reservation", fail)
+    attempt.execute()
+    state = json.loads((attempt.run / "state.json").read_text())
+    assert state["state"] == "succeeded"
+    assert state["result_sha256"] == _sha256_file(attempt.output) == _sha256_file(attempt.run / "result.json")
+    assert "reservation filesystem unavailable" in caplog.text
+
+
+def test_cleanup_failure_does_not_replace_workload_error(attempt, monkeypatch, caplog):
+    def fail_workload(*args, **kwargs):
+        raise ValueError("invalid training input")
+
+    def fail_cleanup(*args):
+        raise OSError("reservation filesystem unavailable")
+
+    monkeypatch.setattr(workload_module, "execute_workload", fail_workload)
+    monkeypatch.setattr(durable, "_release_output_reservation", fail_cleanup)
+    with pytest.raises(ValueError, match="invalid training input"):
+        attempt.execute()
+    state = json.loads((attempt.run / "state.json").read_text())
+    assert state["state"] == "failed" and state["error"] == "ValueError: invalid training input"
+    assert not attempt.output.exists()
+    assert "reservation filesystem unavailable" in caplog.text
+
+
+@pytest.mark.parametrize("outcome", ["failed", "cancelled"])
+def test_late_result_cannot_overwrite_a_terminal_decision(attempt, monkeypatch, outcome):
+    def finish_before_returning(*args, **kwargs):
+        with durable._state_lock(attempt.run):
+            durable._write_state(attempt.run, outcome, error="externally observed outcome")
+        return attempt.result
+
+    monkeypatch.setattr(workload_module, "execute_workload", finish_before_returning)
+    with pytest.raises(durable.JobFailedError, match="already finished"):
+        attempt.execute()
+    state = json.loads((attempt.run / "state.json").read_text())
+    assert state["state"] == outcome and state["error"] == "externally observed outcome"
+    assert not attempt.output.exists() and not (attempt.run / "result.json").exists()
+    assert not any((attempt.run.parent / ".output-reservations").iterdir())
+
+
+def test_deleted_owner_directory_does_not_reserve_output_forever(local_service, tmp_path):
+    spec = TrainingSpec.create(game="rock_paper_scissors", seed=7)
+    output = tmp_path / "result.json"
+    first = local_service.submit(spec, output=output)
+    shutil.rmtree(first.run_directory)
+    second = local_service.submit(spec, output=output)
+    assert second.id != first.id
+
+
+def test_finished_attempt_preserves_start_time_and_process_identity(local_service):
+    job = local_service.submit(evaluation())
+    process = {"started_at": "2026-11-10T00:00:00+00:00", "pid": 123, "process_identity": "proc:42"}
+    write_document({"schema_version": 1, "state": "running", **process}, job.run_directory / "state.json")
+    record = json.loads((job.run_directory / "job.json").read_text())
+    with durable._state_lock(job.run_directory):
+        durable._finish_attempt(job.run_directory, record, "failed", error="test failure")
+    state = json.loads((job.run_directory / "state.json").read_text())
+    assert {key: state[key] for key in process} == process

@@ -68,16 +68,16 @@ class _MCTSSession(OpponentSession):
     def __init__(self, opponent: OpenSpielMCTSOpponent, spiel_game: pyspiel.Game) -> None:
         self._opponent, self._spiel_game = opponent, spiel_game
 
-    def act(self, envs: Sequence[GameInstance], rngs: Sequence[Random]) -> list[Action]:
+    def act(self, env: GameInstance, rows: Sequence[int], rngs: Sequence[Random]) -> list[Action]:
         actions = []
-        for env, rng in zip(envs, rngs, strict=True):
+        for row, rng in zip(rows, rngs, strict=True):
             seed = rng.getrandbits(31)  # OpenSpiel takes signed 32-bit seeds.
             evaluator = pyspiel.RandomRolloutEvaluator(self._opponent.rollouts, seed)
             bot = pyspiel.MCTSBot(
                 self._spiel_game, evaluator, self._opponent.uct_c, self._opponent.max_simulations,
                 1024, self._opponent.solve, seed, False
             )
-            actions.append(int(bot.step(env.spiel_state())))
+            actions.append(int(bot.step(env.spiel_state(row))))
 
         return actions
 

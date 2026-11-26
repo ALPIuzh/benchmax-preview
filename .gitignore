@@ -25,3 +25,6 @@ docs/notebooks/
 # Private notebook connection settings and obfuscation mappings.
 .local/*
 !.local/slurm-demo.example.json
+
+# Local Claude Code settings, worktrees and previews.
+.claude/

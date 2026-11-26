@@ -1,0 +1,4 @@
+# Always runs native JAX. Plain ippo picks JAX or Torch from the game.
+_extends_: ippo
+backend: jax
+_fixed_: [backend]

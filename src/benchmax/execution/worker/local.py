@@ -142,6 +142,8 @@ class LocalWorkerRuntime:
         """Execute one kernel, serving its policy queries in this process."""
 
         with self._lock:
+            if self._active_worker_pid is not None:
+                raise EvaluationWorkerError("worker calls cannot be nested inside a policy callback")
             state = self._ensure_started()
             self._next_invocation_id += 1
             invocation_id = self._next_invocation_id
@@ -228,6 +230,9 @@ class LocalWorkerRuntime:
                     raise EvaluationCancelled("evaluation was cancelled") from error
 
                 raise
+            except protocol.ControlProtocolError as error:
+                self._discard_state(state)
+                raise EvaluationWorkerProtocolError(str(error)) from error
             except (protocol.ControlChannelClosed, OSError) as error:
                 crashed = _crashed(state, "lost the worker control channel")
                 cancelled = self._consume_cancellation(state.process.pid)

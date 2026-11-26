@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import socket
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,16 +12,16 @@ import pytest
 
 pytest.importorskip("benchmarl")
 
-from benchmax import PolicyProfile, load_game
+from benchmax import PolicyProfile, Reference, load_game
 from benchmax.evaluation import MatrixEvaluator
 
 from benchmax.execution.artifacts.policies import (  # isort: skip
     POLICY_ARTIFACT_SCHEMA_VERSION, ArtifactError, load_policy, write_policy)
+from benchmax.execution.artifacts import arrays
 from benchmax.execution.specs import SpecError, TrainingSpec, _ArtifactMetadata
 from benchmax.integrations.benchmarl import artifact as policy_artifact
 from benchmax.integrations.benchmarl import env as benchmarl_env
 from benchmax.integrations.benchmarl import training as benchmarl_training
-from benchmax.utils import json as json_utils
 from tests.artifact_helpers import write_policy_artifact
 
 
@@ -196,8 +197,21 @@ def test_failed_neural_save_removes_incomplete_output(tmp_path, monkeypatch, tin
     def fail(*args, **kwargs):
         raise OSError("disk write failed")
 
-    monkeypatch.setattr(np if failure_at == "savez" else json_utils, failure_at, fail)
+    monkeypatch.setattr(np if failure_at == "savez" else arrays, failure_at, fail)
     with pytest.raises(OSError, match="disk write failed"):
         policy.save(tmp_path / "failed")
 
     assert not (tmp_path / "failed").exists()
+
+
+def test_frozen_benchmarl_policy_loads_offline(monkeypatch):
+    def forbid_network(*args, **kwargs):
+        pytest.fail("the frozen policy fixture must load without network access")
+
+    monkeypatch.setattr(socket, "create_connection", forbid_network)
+    monkeypatch.setattr(socket.socket, "connect", forbid_network)
+    fixture = Path(__file__).parents[1] / "fixtures" / "benchmarl_ippo_v1"
+    expected = json.loads((fixture / "expected.json").read_text())
+    restored = Reference.from_path(fixture / "manifest.json").result()
+    game = load_game("rock_paper_scissors")
+    assert game.evaluate(restored)["exploitability"] == pytest.approx(expected["exploitability"], abs=1e-6)

@@ -122,7 +122,9 @@ def test_rejects_incompatible_bidding_rule():
     from benchmax import load_game
     from benchmax.evaluation import IncompatibleEvaluatorError
 
-    game = load_game("liars_dice_2d5f", params={"bidding_rule": "reset-quantity"})
+    game = load_game("openspiel.liars_dice", params={"numdice": 2, "dice_sides": 5,
+                                                   "bidding_rule": "reset-quantity"},
+                     evaluator={"name": "exp_a_spiel", "traverser": "Ld2d5fEvaluator"})
     with pytest.raises(IncompatibleEvaluatorError, match="bidding_rule"):
         game.evaluate(lambda p, o, a, m: m / m.sum(axis=1, keepdims=True))
 

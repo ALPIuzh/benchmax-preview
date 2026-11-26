@@ -6,7 +6,7 @@ A [Game](core.md) defines the players, observations, actions, and environment. A
 
 | Term | Meaning |
 | --- | --- |
-| Environment (`GameInstance`) | Mutable state of one episode, created by `game.new_env()`. |
+| Environment (`GameInstance`) | Mutable state of a batch of independent episodes, created by `game.new_env(batch_size)`. |
 | Exact tree (`GameTreeNode`) | A branching representation for traversing game histories, available for some games. |
 | Observation | Information supplied to a player's policy. |
 | Information set | Histories a player cannot distinguish, so the strategy must behave consistently across them. |

@@ -11,9 +11,9 @@ import torch
 from benchmarl.experiment import Experiment
 
 from benchmax import PolicyProfile, load_game
-from benchmax.integrations.benchmarl.ppo import _can_use_cuda_graphs, _PPOExperiment
-from benchmax.integrations.benchmarl.training import _create_experiment
-from benchmax.training.algorithm import load_training_function
+from benchmax.integrations.benchmarl.ppo import _BufferedPPOExperiment, _can_use_cuda_graphs, _PPOExperiment
+from benchmax.integrations.benchmarl.training import _build_settings, _create_experiment
+from benchmax.training.algorithm import load_algorithm
 
 
 @pytest.fixture(autouse=True)
@@ -25,7 +25,7 @@ def single_torch_thread():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph execution needs a GPU")
-@pytest.mark.parametrize("algorithm", ["ippo", "mappo"])
+@pytest.mark.parametrize("algorithm", ["benchmarl.ippo", "benchmarl.mappo"])
 @pytest.mark.parametrize(
     "clip,loss_type,adam",
     [
@@ -52,12 +52,11 @@ def test_graphed_updates_match_upstream_with_changing_data_and_short_batches(alg
         experiments = []
         try:
             for graphs in (False, True):
-                function = load_training_function(
-                    algorithm, device="cuda", total_frames=32, params=params, cuda_graphs=graphs
-                )
+                function = _build_settings(name=algorithm.removeprefix("benchmarl."), device="cuda",
+                                           total_frames=32, params=params, cuda_graphs=graphs)
                 experiments.append(_create_experiment(game, function, seed=17, device="cuda", output_dir=directory))
             reference, optimized = experiments
-            assert type(reference) is Experiment
+            assert type(reference) is _BufferedPPOExperiment
             assert type(optimized) is _PPOExperiment
             batch = next(iter(reference.collector))
             for group in reference.group_map:
@@ -97,24 +96,29 @@ def test_graphed_updates_match_upstream_with_changing_data_and_short_batches(alg
                 experiment.close()
 
 
-@pytest.mark.parametrize("algorithm", ["ippo", "mappo"])
-def test_cpu_uses_upstream_experiment(algorithm):
+@pytest.mark.parametrize("algorithm", ["benchmarl.ippo", "benchmarl.mappo"])
+def test_cpu_uses_buffered_collection_and_upstream_optimizer(algorithm):
     from tests.training_helpers import tiny_training_params
 
-    function = load_training_function(algorithm, total_frames=8, params=tiny_training_params())
+    function = _build_settings(name=algorithm.removeprefix("benchmarl."), total_frames=8, params=tiny_training_params())
     with tempfile.TemporaryDirectory() as directory:
         experiment = _create_experiment(
             load_game("rock_paper_scissors"), function, seed=7, device="cpu", output_dir=directory
         )
         try:
-            assert type(experiment) is Experiment
+            assert type(experiment) is _BufferedPPOExperiment
+            assert experiment.collector._buffered
+            assert type(experiment)._optimizer_loop is Experiment._optimizer_loop
+            for optimizers in experiment.optimizers.values():
+                for optimizer in optimizers.values():
+                    assert not any(group.get("capturable", False) for group in optimizer.param_groups)
         finally:
             experiment.close()
 
 
 @pytest.mark.parametrize("unsupported", ["optimizer", "differentiable", "activation", "norm", "algorithm"])
 def test_custom_configurations_keep_the_upstream_path(unsupported):
-    function = load_training_function("ippo")
+    function = _build_settings(name="ippo")
     algorithm, config, model = function.algorithm, function.experiment, function.model
     config.train_device = "cuda"
     assert _can_use_cuda_graphs(algorithm, config, model)
@@ -134,7 +138,7 @@ def test_custom_configurations_keep_the_upstream_path(unsupported):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph execution needs a GPU")
-@pytest.mark.parametrize("algorithm", ["ippo", "mappo"])
+@pytest.mark.parametrize("algorithm", ["benchmarl.ippo", "benchmarl.mappo"])
 def test_cuda_training_matches_eager_and_round_trips_policy(algorithm, tmp_path):
     from benchmax.execution.artifacts.policies import load_policy, write_policy
     from benchmax.training import train
@@ -152,7 +156,8 @@ def test_cuda_training_matches_eager_and_round_trips_policy(algorithm, tmp_path)
     }
     policies = [
         train(
-            game, algorithm, total_frames=128, seed=7, device="cuda", verbose=False, params=params, cuda_graphs=graphs
+            game, algorithm, total_frames=128, seed=7, device="cuda", verbose=False, params=params,
+            backend_params={"torch": {"cuda_graphs": graphs}}
         )
         for graphs in (False, True, True)
     ]
@@ -182,9 +187,8 @@ def test_cuda_response_training_matches_eager(game_name):
     opponents = PolicyProfile(lambda p, obs, actions, mask: mask / mask.sum(axis=1, keepdims=True))
     states = []
     for graphs in (False, True):
-        trainer = load_training_function(
-            "ippo", device="cuda", total_frames=24, verbose=False, params=tiny_training_params(), cuda_graphs=graphs,
-        )
+        trainer = load_algorithm("benchmarl.ippo", device="cuda", total_frames=24, verbose=False,
+                                 params=tiny_training_params(), backend_params={"torch": {"cuda_graphs": graphs}})
         checkpoints = []
         response = trainer.best_response(
             game, opponents, 1, seed=7, checkpoint_frames=(8, 24),
@@ -200,7 +204,7 @@ def test_cuda_response_training_matches_eager(game_name):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph execution needs a GPU")
-@pytest.mark.parametrize("algorithm", ["ippo", "mappo"])
+@pytest.mark.parametrize("algorithm", ["benchmarl.ippo", "benchmarl.mappo"])
 def test_indexed_replay_keeps_sampler_and_refreshed_storage(algorithm, tmp_path):
     from benchmax.integrations.benchmarl.env import _ResponseCheckpoints
 
@@ -216,7 +220,8 @@ def test_indexed_replay_keeps_sampler_and_refreshed_storage(algorithm, tmp_path)
     try:
         game = load_game("kuhn_poker")
         for index in range(2):
-            function = load_training_function(algorithm, device="cuda", total_frames=96, params=params)
+            function = _build_settings(name=algorithm.removeprefix("benchmarl."), device="cuda",
+                                       total_frames=96, params=params)
             experiments.append(_create_experiment(
                 game, function, seed=17, device="cuda", output_dir=str(tmp_path),
                 callbacks=[_ResponseCheckpoints(game, 0, (96,), lambda policy, frames: None)] if index else None,
@@ -271,11 +276,11 @@ def test_tf32_request_is_scoped_and_survives_policy_serialization(tmp_path):
         },
     }
     game = load_game("kuhn_poker")
-    policy = train(game, "mappo", total_frames=128, seed=7, device="cuda", verbose=False,
-                   params=params, matmul_precision="tf32")
+    policy = train(game, "benchmarl.mappo", total_frames=128, seed=7, device="cuda", verbose=False,
+                   params=params, backend_params={"torch": {"matmul_precision": "tf32"}})
     assert torch.backends.cuda.matmul.fp32_precision == previous
     spec = policy._portable_training
-    assert spec.algorithm.overrides["matmul_precision"] == "tf32"
+    assert spec.algorithm.overrides["backend_params"]["torch"]["matmul_precision"] == "tf32"
     reference = write_policy(policy, spec, tmp_path / "tf32-policy")
     restored = load_policy(reference, expected_game=spec.game)
     expected, actual = game.evaluate(policy), game.evaluate(restored)

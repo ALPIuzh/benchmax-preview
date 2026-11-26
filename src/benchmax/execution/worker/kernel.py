@@ -63,7 +63,7 @@ class InProcessRuntime:
 
         _validate_kernel_arguments(args, kwargs)
 
-        with use_prepared_resource_store(self._prepared_resources):
+        with use_prepared_resource_store(self._prepared_resources), use_evaluation_runtime(self):
             result = kernel.function(*args, **kwargs)
 
         _validate_kernel_result(result)

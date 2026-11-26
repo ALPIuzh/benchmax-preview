@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import sys
 from pathlib import Path
 
@@ -10,11 +12,9 @@ import pytest
 from benchmax import load_game
 from benchmax.execution import Job, SlurmTarget
 from benchmax.training import train
-from tests.training_helpers import tiny_training_params
 
 
 def test_slurm_control_and_attempt_processes_train_and_evaluate(tmp_path, monkeypatch):
-    pytest.importorskip("benchmarl")
     monkeypatch.setenv("BENCHMAX_ARTIFACTS", str(tmp_path / "download-cache"))
     scheduler = tmp_path / "scheduler"
     scheduler.mkdir()
@@ -22,7 +22,6 @@ def test_slurm_control_and_attempt_processes_train_and_evaluate(tmp_path, monkey
     (scheduler / "dispatch.py").write_text(f'''import json
 import os
 import pathlib
-import subprocess
 import sys
 import time
 
@@ -45,7 +44,8 @@ while True:
     if time.monotonic() >= deadline:
         sys.exit(1)
     time.sleep(0.02)
-sys.exit(subprocess.call(['sh', script], env={{**os.environ, 'SLURM_JOB_ID': job_id}}))
+os.environ['SLURM_JOB_ID'] = job_id
+os.execlp('sh', 'sh', script)
 ''')
     # This executable only launches a tiny local subprocess. It is not Slurm.
     (scheduler / "sbatch").write_text(f'''#!{sys.executable}
@@ -61,8 +61,8 @@ script = pathlib.Path(sys.argv[-1])
 log = next(arg.split('=', 1)[1] for arg in sys.argv if arg.startswith('--output='))
 dependency = next((arg.split(':', 1)[1] for arg in sys.argv if arg.startswith('--dependency=afterok:')), '')
 with open(log, 'w') as stream:
-    process = subprocess.Popen([sys.executable, {str(scheduler / 'dispatch.py')!r}, job_id, str(script), dependency],
-                               stdout=stream, stderr=stream, start_new_session=True)
+    subprocess.Popen([sys.executable, {str(scheduler / 'dispatch.py')!r}, job_id, str(script), dependency],
+                     stdout=stream, stderr=stream, start_new_session=True)
 pathlib.Path({str(scheduler)!r}, job_id + '.json').write_text(json.dumps({{'run': str(script.parent)}}))
 pathlib.Path({str(scheduler)!r}, job_id + '.argv.json').write_text(json.dumps(sys.argv[1:]))
 print(job_id)
@@ -81,15 +81,13 @@ print(job_id + '|' + {{'succeeded': 'COMPLETED', 'failed': 'FAILED'}}.get(state,
     for executable in scheduler.iterdir():
         executable.chmod(0o700)
 
-    import os
     monkeypatch.setenv("PATH", str(scheduler) + os.pathsep + os.environ["PATH"])
     target = SlurmTarget(python=sys.executable, workspace=str(tmp_path), runs=str(tmp_path / "runs"),
                          artifacts=str(tmp_path / "policies"), poll_seconds=0.1)
-    game = load_game("rock_paper_scissors")
-    job = train(game, seed=7, device="cpu", total_frames=8, submit=True, params=tiny_training_params()).run(target)
+    game = load_game("kuhn_poker")
+    job = train(game, "cfr", seed=7, iterations=2, submit=True).run(target)
     reference = job.reference()
     evaluation = game.evaluate(reference, submit=True).run(target)
-    import json
 
     commands = [json.loads(path.read_text()) for path in scheduler.glob("*.argv.json")]
     assert sum(any(arg.startswith("--dependency=afterok:") for arg in argv) for argv in commands) == 1
@@ -97,14 +95,10 @@ print(job_id + '|' + {{'succeeded': 'COMPLETED', 'failed': 'FAILED'}}.get(state,
     actual = evaluation.result(timeout=30)
     saved = reference.save(timeout=30, path=tmp_path / "downloaded")
     policy = saved.result()
-    download = tmp_path / "downloaded/manifest.json"
-    assert download.is_file()
     expected = game.evaluate(policy)
-    assert game.evaluate(download)["exploitability"] == pytest.approx(expected["exploitability"])
-    assert game.evaluate(saved)["exploitability"] == pytest.approx(expected["exploitability"])
-    assert actual["exploitability"] == pytest.approx(expected["exploitability"])
-    assert game.evaluate(reference)["exploitability"] == pytest.approx(expected["exploitability"])
-    assert Job.open(evaluation.id, target=target).result() == actual
+    for source in (tmp_path / "downloaded/manifest.json", saved, reference):
+        assert game.evaluate(source) == expected
+    assert actual == Job.open(evaluation.id, target=target).result() == expected
     assert job.output.parent.parent == tmp_path / "policies"
 
     from benchmax.storage import LocalStore
@@ -113,14 +107,13 @@ print(job_id + '|' + {{'succeeded': 'COMPLETED', 'failed': 'FAILED'}}.get(state,
     stored_job = game.evaluate(stored, submit=True)
     assert stored_job.progress().dependencies == ()
     stored_job.run(target)
-    assert stored_job.result(timeout=30)["exploitability"] == pytest.approx(expected["exploitability"])
+    assert stored_job.result(timeout=30) == expected
     resolved = json.loads((tmp_path / "runs" / stored_job.id / "resolved-spec.json").read_text())
     assert resolved["policy"]["digest"]
     assert Path(resolved["policy"]["uri"]).is_file()
 
 
 def test_local_target_processes_wait_for_training_and_evaluate_saved_references(tmp_path, monkeypatch):
-    import json
     import shutil
     import subprocess
     import time
@@ -131,7 +124,6 @@ def test_local_target_processes_wait_for_training_and_evaluate_saved_references(
     from benchmax.execution.artifacts.policies import ArtifactError
     from benchmax.execution.targets.local import LocalJobService
 
-    pytest.importorskip("benchmarl")
     monkeypatch.setenv("BENCHMAX_ARTIFACTS", str(tmp_path / "artifacts"))
     gate = tmp_path / "release-training"
     dispatcher = tmp_path / "dispatch.py"
@@ -162,12 +154,11 @@ os.execv(sys.argv[1], sys.argv[1:])
 
     target = LocalTarget(runs=str(tmp_path / "runs"))
     monkeypatch.setattr(LocalTarget, "service", lambda self: LocalJobService(self.runs, launcher=launch))
-    game = load_game("rock_paper_scissors")
+    game = load_game("kuhn_poker")
     training_output = tmp_path / "training.json"
 
     try:
-        training = train(game, seed=7, device="cpu", total_frames=8, submit=True,
-                         params=tiny_training_params(), output=training_output).run(target)
+        training = train(game, "cfr", seed=7, iterations=10, submit=True, output=training_output).run(target)
         evaluation = game.evaluate(training.reference(), submit=True, output=tmp_path / "evaluation.json").run(target)
         deadline = time.monotonic() + 10
 
@@ -190,7 +181,7 @@ os.execv(sys.argv[1], sys.argv[1:])
         assert manifest.parent.parent == tmp_path
 
         with pytest.raises(ArtifactError, match="incompatible with game"):
-            load_game("kuhn_poker").evaluate(training.reference())
+            load_game("rock_paper_scissors").evaluate(training.reference())
 
         with monkeypatch.context() as guard:
             guard.setattr(np, "load", lambda *a, **kw: pytest.fail("saving must not load tensor arrays"))

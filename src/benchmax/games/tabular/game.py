@@ -12,15 +12,16 @@ rather than optional.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Self
 
 import numpy as np
 
-from benchmax.core import Game, GameInstance, TimeStep, _validate_joint_actions
+from benchmax.arrays import normalized_numpy_probabilities, sample_categorical
+from benchmax.core import Game, GameInstance, TimeStep
 from benchmax.policy import PolicyProfile
-from benchmax.seeding import derive_seed, numpy_generator
-from benchmax.types import Action, Observation, Player
+from benchmax.seeding import numpy_streams
+from benchmax.types import Observation, Player, Rewards
 
 if TYPE_CHECKING:
     from benchmax.evaluation import Evaluator
@@ -29,7 +30,8 @@ if TYPE_CHECKING:
 class TabularMarkovGame(Game):
     """A simultaneous-move Markov game defined by explicit tensors.
 
-    Model arrays are validated and copied at construction, and later edits are the caller's responsibility.
+    Model arrays are validated and copied at construction; probability rows are normalized.
+    Later edits are the caller's responsibility.
 
     Algorithms may read :attr:`transitions` and :attr:`rewards` directly.
 
@@ -102,14 +104,10 @@ class TabularMarkovGame(Game):
 
         self.observation_table = _model_array(observations, (num_states, observations.shape[1]), "observation_table")
         observation_table = self.observation_table
-        self._observation_rows = {
-            row.tobytes(): index for index, row in enumerate(observation_table)
-        }
+        # Positive and negative zero encode the same observation.
+        self._observation_rows = {(row + 0.0).tobytes(): index for index, row in enumerate(observation_table)}
         if len(self._observation_rows) != num_states:
-            raise ValueError(
-                "observation_table must encode every state distinctly; "
-                "two states share an observation"
-            )
+            raise ValueError("observation_table must encode every state distinctly; two states share an observation")
 
         if discount is None:
             raise ValueError("tabular games require a discount in [0, 1)")
@@ -118,13 +116,8 @@ class TabularMarkovGame(Game):
         super().__init__(
             name=name,
             players=players,
-            observation_spaces={
-                player: (observation_size,) for player in players
-            },
-            action_spaces={
-                player: tuple(range(action_counts[index]))
-                for index, player in enumerate(players)
-            },
+            observation_spaces={player: (observation_size,) for player in players},
+            action_spaces={player: tuple(range(action_counts[index])) for index, player in enumerate(players)},
             state_space=(observation_size,),
             is_fully_observable=True,
             is_simultaneous=True,
@@ -164,12 +157,9 @@ class TabularMarkovGame(Game):
         rows = np.ascontiguousarray(np.asarray(observations, dtype=float))
 
         try:
-            return np.array([self._observation_rows[row.tobytes()] for row in rows], dtype=int)
+            return np.array([self._observation_rows[(row + 0.0).tobytes()] for row in rows], dtype=int)
         except KeyError as error:
-            raise KeyError(
-                f"observation {error.args[0]!r} does not belong to "
-                f"{self.name!r}"
-            ) from None
+            raise KeyError(f"observation {error.args[0]!r} does not belong to {self.name!r}") from None
 
     def _policy_tables(self, policy_profile: PolicyProfile) -> dict[Player, np.ndarray]:
         """Materialize each player's validated strategy over every state in one call."""
@@ -179,13 +169,12 @@ class TabularMarkovGame(Game):
         for player in self.players:
             action_space = self.action_spaces[player]
             legal_actions = np.ones((self.num_states, len(action_space)), dtype=bool)
-            policies[player] = policy_profile(player, observations, action_space, legal_actions)
+            probabilities = policy_profile(player, observations, action_space, legal_actions)
+            policies[player] = normalized_numpy_probabilities(probabilities)
 
         return policies
 
-    def tabular_profile(
-        self, policies: Mapping[Player, np.ndarray]
-    ) -> PolicyProfile:
+    def tabular_profile(self, policies: Mapping[Player, np.ndarray]) -> PolicyProfile:
         """Adapt one strategy table per player into a policy profile.
 
         A tabular game knows how it encodes its states, so a strategy indexed by
@@ -211,10 +200,7 @@ class TabularMarkovGame(Game):
             table = np.asarray(policies[player], dtype=float)
             expected = (self.num_states, len(self.action_spaces[player]))
             if table.shape != expected:
-                raise ValueError(
-                    f"strategy for player {player} must have shape {expected!r}; "
-                    f"got {table.shape!r}"
-                )
+                raise ValueError(f"strategy for player {player} must have shape {expected!r}; got {table.shape!r}")
 
             tables[player] = table
 
@@ -225,9 +211,10 @@ class TabularMarkovGame(Game):
         }
         return PolicyProfile.from_table(entries)
 
-    def new_env(self) -> GameInstance:
-        """Create an independent environment with its own transition RNG."""
-        return _TabularMarkovGameInstance(self)
+    def new_env(self, batch_size: int = 1) -> GameInstance:
+        """Create a vectorized environment with its own transition RNG."""
+        return _TabularMarkovGameInstance(self, batch_size)
+
 
 class TabularZeroSumMarkovGame(TabularMarkovGame):
     """A two-player tabular Markov game in which the rewards sum to zero.
@@ -277,59 +264,72 @@ class _TabularMarkovGameInstance(GameInstance):
 
     game: TabularMarkovGame
 
-    def __init__(self, game: TabularMarkovGame) -> None:
-        super().__init__(game)
-        self._rng: np.random.Generator | None = None
-        self._state: int | None = None
+    def __init__(self, game: TabularMarkovGame, batch_size: int) -> None:
+        super().__init__(game, batch_size)
+        self._rngs: tuple[np.random.Generator, ...] | None = None
+        self._states = np.full(batch_size, -1, dtype=int)
 
-    def _time_step(self, rewards: dict[Player, float]) -> TimeStep:
-        assert self._state is not None
-        observation = self.game.observation(self._state)
+    def _time_step(self, rewards: Rewards) -> TimeStep:
+        initialized = self._states >= 0
+        observed = np.zeros((self.batch_size, self.game.observation_table.shape[1]), dtype=float)
+        observed[initialized] = self.game.observation_table[self._states[initialized]]
+
+        players, actions = self._simultaneous_masks(initialized)
         return TimeStep(
-            observations={player: observation for player in self.game.players},
+            observations={player: observed.copy() for player in self.game.players},
             rewards=rewards,
-            players_to_act=self.game.players,
-            legal_actions={
-                player: self.game.action_spaces[player]
-                for player in self.game.players
-            },
-            terminated=False,
-            truncated=False,
+            players_to_act=players,
+            legal_action_masks=actions,
+            terminated=np.zeros(self.batch_size, dtype=bool),
+            truncated=np.zeros(self.batch_size, dtype=bool),
             info={},
         )
 
-    def reset(self, seed: int | None = None) -> TimeStep:
+    def reset(
+        self, seed: int | Sequence[int] | np.ndarray | None = None, *, mask: np.ndarray | None = None
+    ) -> TimeStep:
+        rows = self._row_mask(mask)
         if seed is not None:
-            self._rng = numpy_generator(derive_seed(seed, "tabular-environment", 0))
+            streams = numpy_streams(seed, "tabular-environment", self.batch_size)
+            self._rngs = self._reseed_streams(self._rngs, streams, rows)
 
-        if self._rng is None:
+        if self._rngs is None:
             raise RuntimeError("the first reset requires an explicit seed")
 
-        self._state = int(
-            self._rng.choice(self.game.num_states, p=self.game.initial_state_distribution)
-        )
-        return self._time_step({player: 0.0 for player in self.game.players})
+        selected = np.flatnonzero(rows)
+        self._states[selected] = [
+            self._rngs[row].choice(self.game.num_states, p=self.game.initial_state_distribution) for row in selected
+        ]
+        return self._time_step(self._zero_rewards())
 
-    def state(self) -> Observation:
-        if self._state is None:
+    def state(self) -> np.ndarray:
+        if np.any(self._states < 0):
             raise RuntimeError("reset must be called before state")
 
-        return self.game.observation(self._state)
+        return self.game.observation_table[self._states]
 
-    def step(self, actions: Mapping[Player, Action]) -> TimeStep:
-        if self._state is None:
+    def step(self, actions: Mapping[Player, np.ndarray], *, mask: np.ndarray | None = None) -> TimeStep:
+        rows = self._row_mask(mask)
+        if np.any(rows & (self._states < 0)):
             raise RuntimeError("reset must be called before step")
 
-        _validate_joint_actions(actions, self.game.action_spaces)
+        normalized = self._action_batches(actions)
 
-        joint = (self._state, *(actions[player] for player in self.game.players))
-        rewards = {
-            player: float(self.game.rewards[player][joint])
-            for player in self.game.players
-        }
-        self._state = int(
-            self._rng.choice(self.game.num_states, p=self.game.transitions[joint])
-        )
+        for player, values in normalized.items():
+            if not np.isin(values[rows], self.game.action_spaces[player]).all():
+                raise ValueError(f"actions contain an illegal action for player {player}")
+
+        selected = np.flatnonzero(rows)
+        joint = (self._states[selected], *(normalized[player][selected] for player in self.game.players))
+        rewards = self._zero_rewards()
+
+        for player in self.game.players:
+            rewards[player][selected] = self.game.rewards[player][joint]
+
+        probabilities = self.game.transitions[joint]
+        assert self._rngs is not None
+        draws = np.fromiter((self._rngs[row].random() for row in selected), dtype=float, count=len(selected))
+        self._states[selected] = sample_categorical(probabilities, draws)
         return self._time_step(rewards)
 
 
@@ -344,4 +344,8 @@ def _model_array(value: np.ndarray, shape: tuple[int, ...], label: str, *, distr
     if distribution and (np.any(array < 0) or not np.allclose(array.sum(axis=-1), 1.0)):
         raise ValueError(f"{label} must be nonnegative and sum to one along its last axis")
 
-    return array.copy()
+    array = array.copy()
+    if distribution:
+        array /= array.sum(axis=-1, keepdims=True)
+
+    return array

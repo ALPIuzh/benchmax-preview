@@ -43,20 +43,22 @@ def test_reproducible_arrays_match_replayed_environments(name, max_steps):
         t = 0
         expected_returns = np.zeros(len(game.players))
         while t < limits[episode] and not step.terminated:
-            actions = {}
-            for player in step.players_to_act:
+            actions = {p: np.zeros(1, dtype=int) for p in game.players}
+            for player in game.players:
+                if not step.players_to_act[player][0]:
+                    continue
                 rows = data[player]
                 selected = np.flatnonzero((rows["episode_ids"] == episode) & (rows["step_ids"] == t))
                 assert len(selected) == 1
                 row = selected[0]
-                np.testing.assert_array_equal(rows["observations"][row], step.observations[player])
+                np.testing.assert_array_equal(rows["observations"][row], step.observations[player][0])
                 np.testing.assert_array_equal(rows["legal_action_mask"][row],
-                                              [a in step.legal_actions[player] for a in game.action_spaces[player]])
-                actions[player] = int(rows["actions"][row])
-                assert actions[player] in step.legal_actions[player]
+                                              step.legal_action_masks[player][0])
+                actions[player][0] = rows["actions"][row]
+                assert step.legal_action_masks[player][0, game.action_spaces[player].index(actions[player][0])]
 
             step = env.step(actions)
-            expected_returns += [step.rewards[p] for p in game.players]
+            expected_returns += [step.rewards[p][0] for p in game.players]
             t += 1
         np.testing.assert_array_equal(returns[episode], expected_returns)
         assert not step.truncated
@@ -105,13 +107,13 @@ def test_complete_episode_mode_rejects_environment_truncation(monkeypatch, at_re
     game = load_game("kuhn_poker")
     original = game.new_env
 
-    def new_env():
-        env = original()
+    def new_env(batch_size=1):
+        env = original(batch_size)
         method = env.reset if at_reset else env.step
 
         def truncated(*args, **kwargs):
-            return replace(method(*args, **kwargs), observations={}, legal_actions={}, players_to_act=(),
-                           terminated=False, truncated=True)
+            return replace(method(*args, **kwargs), terminated=np.zeros(batch_size, dtype=bool),
+                           truncated=np.ones(batch_size, dtype=bool))
 
         if at_reset:
             env.reset = truncated
@@ -131,17 +133,17 @@ def test_observations_survive_environment_buffer_reuse(monkeypatch):
     game = load_game("rock_paper_scissors")
     env = game.new_env()
     original_reset, original_step = env.reset, env.step
-    observation = np.array([0.0])
+    observation = np.array([[0.0]])
 
     def reset(seed):
         return replace(original_reset(seed=seed), observations={p: observation for p in game.players})
 
-    def step(actions):
+    def step(actions, *, mask=None):
         observation[:] = 99
-        return original_step(actions)
+        return original_step(actions, mask=mask)
 
     env.reset, env.step = reset, step
-    monkeypatch.setattr(game, "new_env", lambda: env)
+    monkeypatch.setattr(game, "new_env", lambda batch_size=1: env)
     _, data = game.rollout(uniform, seed=7, collect_data=True)
     for player in game.players:
         np.testing.assert_array_equal(data[player]["observations"], [[0.0]])
@@ -185,3 +187,17 @@ def test_global_rng_isolation():
     after = np.random.get_state()
     assert numpy_state[0] == after[0] and numpy_state[2:] == after[2:]
     np.testing.assert_array_equal(numpy_state[1], after[1])
+
+
+def test_action_sampling_respects_cdf_boundaries_and_zero_weight_columns():
+    from types import SimpleNamespace
+
+    from benchmax._rollout import sample_actions
+
+    game = MatrixGame(name="sampling", rewards={0: np.zeros(5)}, action_spaces={0: (10, 20, 30, 40, 50)})
+    step = game.new_env(3).reset()
+    def profile(p, obs, actions, mask):
+        return np.tile([0., .25, 0., .75, 0.], (len(obs), 1))
+    rngs = [SimpleNamespace(random=lambda value=value: value) for value in (0., .25, np.nextafter(1., 0.))]
+    actions = sample_actions(game, profile, step, rngs)
+    np.testing.assert_array_equal(actions[0], [20, 40, 40])

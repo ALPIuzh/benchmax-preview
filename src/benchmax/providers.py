@@ -20,14 +20,14 @@ Adding a provider currently means adding an integration to the BenchMAX source. 
 5. **Check a small example** with ``load_game("mylib.example")``: create an environment, reset it, and step through
    legal actions. A game adapter alone has no evaluator, so attach a compatible one before evaluating policies.
 
-For example, the entry in ``PROVIDERS`` would be:
+For example, ``PROVIDERS`` would map ``"mylib"`` to:
 
 .. code-block:: python
 
-    "mylib": Provider(
+    Provider(
         name="mylib", supplies=("game",), module="mylib", extra="mylib",
         implementation="benchmax.integrations.mylib.provider", entry_key="library_name"
-    ),
+    )
 
 Its ``base_config(entry)`` would return a configuration matching your adapter's constructor:
 
@@ -47,6 +47,7 @@ not need one YAML file per library game.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib.util import find_spec
 
@@ -61,20 +62,29 @@ class Provider:
             named exactly as the groups are: ``"game"``, ``"algorithm"``.
         module: Module whose presence indicates the provider is installed.
         extra: Installation extra that provides it, when it is optional.
-        implementation: Module that turns one of this provider's own entry
-            names into BenchMAX configuration. It exposes ``base_config``
-            for one entry and ``available_entries`` for everything the
-            provider can build. Providers without one supply nothing
-            addressable as ``provider.name``.
+        implementation: Module, or modules keyed by group, that turn this
+            provider's entry names into BenchMAX configuration. Each exposes
+            ``base_config`` for one entry and ``available_entries`` for
+            everything the provider can build. Providers without one supply
+            nothing addressable as ``provider.name``.
         entry_key: Configuration key naming the entry supplied by that implementation.
+        backend: Native execution backend, independent of the runtime device or adapter output format.
     """
 
     name: str
     supplies: tuple[str, ...]
     module: str
     extra: str | None = None
-    implementation: str | None = None
+    implementation: str | Mapping[str, str] | None = None
     entry_key: str = "name"
+    backend: str = "unknown"
+
+    def implementation_for(self, group: str) -> str | None:
+        if group not in self.supplies:
+            return None
+        if isinstance(self.implementation, Mapping):
+            return self.implementation.get(group)
+        return self.implementation
 
     @property
     def available(self) -> bool:
@@ -92,18 +102,30 @@ class Provider:
 
 
 PROVIDERS: dict[str, Provider] = {
+    "pgx": Provider(name="pgx", supplies=("game",), module="pgx", extra="pgx",
+                    implementation="benchmax.integrations.pgx.provider", entry_key="pgx_name", backend="jax"),
     "openspiel": Provider(
         name="openspiel", supplies=("game",), module="pyspiel",
-        implementation="benchmax.integrations.openspiel.provider", entry_key="spiel_name"
+        implementation="benchmax.integrations.openspiel.provider", entry_key="spiel_name", backend="cpp"
     ),
     "exp_a_spiel": Provider(
         name="exp_a_spiel", supplies=("evaluator",), module="benchmax.integrations.exp_a_spiel._exp_a_spiel"
     ),
     "benchmarl": Provider(
-        name="benchmarl", supplies=("algorithm",), module="benchmarl", extra="training",
-        implementation="benchmax.integrations.benchmarl.provider"
+        name="benchmarl", supplies=("algorithm", "game"), module="benchmarl", extra="training",
+        implementation={"algorithm": "benchmax.integrations.benchmarl.provider",
+                        "game": "benchmax.integrations.benchmarl.games"}, backend="torch"
     ),
 }
+
+
+def get_backend(provider: str) -> str:
+    """Read native backend metadata without importing the provider runtime."""
+    source = PROVIDERS.get(provider)
+    if source is not None:
+        return source.backend
+
+    return "numpy" if provider == "benchmax" else "unknown"
 
 
 def list_providers() -> dict[str, bool]:

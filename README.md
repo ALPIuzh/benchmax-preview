@@ -1,6 +1,6 @@
 # BenchMAX
 
-**October 2026 Early Preview — Official Release Planned for January 2027**
+**Early Preview — Official Release Planned for January 2027**
 
 BenchMAX is a library for benchmarking reinforcement learning algorithms across multi-agent games, with a focus on the exploitability of the policies they learn.
 
@@ -9,10 +9,14 @@ Core features:
 - A selection of games and training algorithms, with comparable baselines.
 - Exact exploitability computation for selected games.
 - Approximate exploitability estimation.
-- Integrations with [OpenSpiel](https://github.com/google-deepmind/open_spiel) and [BenchMARL](https://github.com/facebookresearch/BenchMARL).
+- Integrations with [OpenSpiel](https://github.com/google-deepmind/open_spiel), [BenchMARL](https://github.com/facebookresearch/BenchMARL), and [PGX](https://github.com/sotetsuk/pgx).
+- Native JAX training for PGX games, with Torch training through BenchMARL.
 - Pretrained expert policies.
 
 Use BenchMAX to compare new algorithms against baselines and analyse training dynamics!
+
+See the [evaluation reference](docs/reference/evaluation.md) for the optional
+best-response recipe, exact matrix payoff scoring, and actor/critic initialization.
 
 ## Overview of the Core API
 
@@ -22,9 +26,10 @@ BenchMAX allows you to easily load a game by name, create an independent environ
 
 ```python
 from benchmax import load_game
+from benchmax.training import train
 
 game = load_game("kuhn_poker")
-policy_profile = train(game) # train() can be any function that trains a policy profile
+policy_profile = train(game, "cfr", iterations=1_000, seed=7)
 
 results = game.evaluate(policy_profile)
 print(results["nash_conv"], results["exploitability"])
@@ -55,6 +60,7 @@ BenchMAX currently supports the following games and algorithms:
 | Game | Exploitability evaluation |
 | ---- | ------------------------- |
 | Rock-Paper-Scissors | Yes — exact matrix evaluation |
+| Gridworld (3×3) | Exact discounted Nash gap |
 | Kuhn Poker | Yes — exact OpenSpiel evaluation |
 | Phantom Tic-Tac-Toe | Yes — exact traversal (exp-a-spiel) |
 | Abrupt Phantom Tic-Tac-Toe | Yes — exact traversal (exp-a-spiel) |

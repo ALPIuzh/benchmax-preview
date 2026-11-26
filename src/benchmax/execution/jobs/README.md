@@ -4,12 +4,12 @@ A `Job` manages a training or evaluation operation on an execution [target](../t
 
 ```python
 from benchmax import load_game
-from benchmax.execution import LocalTarget
+from benchmax.execution import Job, LocalTarget
 from benchmax.training import train
 
 game = load_game("kuhn_poker")
 target = LocalTarget(runs="./research-runs")
-job = train(game, "cfr", iterations=1_000, seed=7, submit=True)
+job: Job = train(game, "cfr", iterations=1_000, seed=7, submit=True)
 job.run(target)
 policy = job.result()
 ```

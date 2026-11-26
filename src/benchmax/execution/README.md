@@ -5,16 +5,17 @@
 
 ```python
 from benchmax import load_game
-from benchmax.execution import LocalTarget, Target
+from benchmax.execution import Job, LocalTarget, Target
 from benchmax.training import train
 
 target = LocalTarget(runs="./research-runs")
 game = load_game("rock_paper_scissors")
-training = train(game, "mappo", seed=7, submit=True)
+training: Job = train(game, "mappo", seed=7, submit=True)
 training.run(target)
 policy = training.result()
 
-evaluation = game.evaluate(policy, submit=True).run(target)
+evaluation: Job = game.evaluate(policy, submit=True)
+evaluation.run(target)
 metrics = evaluation.result()
 ```
 
@@ -92,7 +93,7 @@ Custom callables work in memory, but saving requires a supported representation.
 Pass a policy reference explicitly, since a `Job` or a metrics reference is not a policy:
 
 ```python
-evaluation = game.evaluate(training.reference(), submit=True)
+evaluation: Job = game.evaluate(training.reference(), submit=True)
 evaluation.run(target)
 metrics = evaluation.result()
 ```
@@ -191,8 +192,10 @@ cluster = SlurmTarget(
     account="team", partition="standard", cpus=1, memory_mb=2048, time_limit="00:10:00", gpus=0,
 )
 cluster.register("university", persist=True)
-training = train(game, "mappo", seed=7, device="cpu", total_frames=6_000, submit=True).run(cluster)
-evaluation = game.evaluate(training.reference(), submit=True).run(cluster)
+training: Job = train(game, "mappo", seed=7, device="cpu", total_frames=6_000, submit=True)
+training.run(cluster)
+evaluation: Job = game.evaluate(training.reference(), submit=True)
+evaluation.run(cluster)
 metrics = evaluation.result()
 ```
 
@@ -208,7 +211,8 @@ on an SSH target automatically uploads its validated manifest and tensor files. 
 a compatible BenchMAX/provider installation, since custom source code is not transferred.
 
 ```python
-evaluation = game.evaluate(local_policy, submit=True).run(cluster)
+evaluation: Job = game.evaluate(local_policy, submit=True)
+evaluation.run(cluster)
 ```
 
 Saved policy paths and file references work too. Uploads use a content-addressed `policy-cache` directory under

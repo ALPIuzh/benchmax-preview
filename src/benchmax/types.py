@@ -1,6 +1,8 @@
 """Type aliases shared by the game and policy interfaces."""
 
-from typing import Any, TypeAlias
+from typing import TypeAlias
+
+import numpy as np
 
 Player: TypeAlias = int
 Action: TypeAlias = int
@@ -8,6 +10,8 @@ Observation: TypeAlias = tuple[float, ...]
 ObservationSpace: TypeAlias = tuple[int, ...]
 ActionSpace: TypeAlias = tuple[Action, ...]
 
-Observations: TypeAlias = dict[Player, Observation]
-Rewards: TypeAlias = dict[Player, float]
-Info: TypeAlias = dict[str, Any]
+Info: TypeAlias = dict[str, np.ndarray]
+Observations: TypeAlias = dict[Player, np.ndarray]
+Rewards: TypeAlias = dict[Player, np.ndarray]
+PlayerMasks: TypeAlias = dict[Player, np.ndarray]
+LegalActionMasks: TypeAlias = dict[Player, np.ndarray]

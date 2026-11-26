@@ -44,9 +44,6 @@ def test_policy_publication_selection_and_saving(tmp_path: Path) -> None:
                  "training_config": {"total_frames": 100, "device": "cpu"}}
     assert stored["manifest"]["producer"]["release"] == release.to_document()
     assert store.find_policies(**selection, release=release) == (published,)
-    assert store.find_policies(**selection, release=release, seed=8) == ()
-    assert store.find_policies(training.game, algorithm=training.algorithm,
-                               training_config={"total_frames": 200, "device": "cpu"}, release=release) == ()
     assert store.find_policies(**selection, release=replace(release, version="0.2.0")) == ()
 
     restored = published.save(tmp_path / "restored")
@@ -56,7 +53,6 @@ def test_policy_publication_selection_and_saving(tmp_path: Path) -> None:
 
 
 def test_policy_methods_select_by_game_algorithm_and_seed(policy_store, tmp_path: Path, monkeypatch) -> None:
-    from benchmax.execution.artifacts import policies as artifacts
     from benchmax.policy import PolicyProfile
 
     training = _training(seed=7)
@@ -85,7 +81,7 @@ def test_policy_methods_select_by_game_algorithm_and_seed(policy_store, tmp_path
         assert path.exists()
         return loaded
 
-    monkeypatch.setattr(artifacts, "load_policy", reconstruct)
+    monkeypatch.setattr("benchmax.storage.store.load_artifact", reconstruct)
     assert policy_store.load_policy(training.game, seed=8) is loaded
     assert first.result() is loaded
     assert seen == [8, 7]
@@ -174,14 +170,48 @@ def test_policy_publication_rejects_metrics_references(tmp_path):
 
 
 def test_policy_publication_accepts_a_training_job_reference(tmp_path, monkeypatch):
-    pytest.importorskip("benchmarl")
     from benchmax import load_game
     from benchmax.training import train
-    from tests.training_helpers import tiny_training_params
 
     policy_store = LocalStore(tmp_path / "store")
     monkeypatch.setenv("BENCHMAX_RUNS", str(tmp_path / "runs"))
-    job = train(load_game("rock_paper_scissors"), seed=7, total_frames=8, device="cpu", verbose=False,
-                submit=True, params=tiny_training_params()).run()
+    job = train(load_game("kuhn_poker"), "cfr", seed=7, iterations=2, submit=True).run()
     published = policy_store.publish_policy(job.reference())
     assert policy_store.validate_policy(published.object).valid
+
+
+def test_effective_selection_loads_equivalent_provenance_and_preserves_exact_identity(policy_store, tmp_path):
+    from benchmax import load_game
+    from benchmax.execution.artifacts.policies import write_policy
+    from benchmax.execution.specs import TrainingSpec
+    from benchmax.policy import PolicyProfile
+
+    implicit = TrainingSpec.create(game="rock_paper_scissors", algorithm="cfr", seed=7)
+    explicit = TrainingSpec.create(
+        game="rock_paper_scissors", game_overrides={"max_episode_steps": 1},
+        algorithm="cfr", algorithm_overrides={"iterations": 1000}, seed=7,
+    )
+    assert implicit.digest != explicit.digest
+    assert TrainingSpec.from_document(explicit.to_document()) == explicit
+    artifact = write_policy(PolicyProfile.from_table({}, fallback="uniform"), explicit, tmp_path / "explicit")
+    published = policy_store.publish_policy(artifact.uri, release=_release())
+
+    assert policy_store.find_policies("rock_paper_scissors", algorithm="cfr") == (published,)
+    assert policy_store.find_policies("rock_paper_scissors", algorithm="cfr", training_config={}) == (published,)
+    assert policy_store.find_policies("rock_paper_scissors", algorithm="cfr",
+                                      training_config={"iterations": 999}) == ()
+    assert policy_store.find_policies("rock_paper_scissors", game_config={"max_episode_steps": 2}) == ()
+    assert policy_store.find_policies("rock_paper_scissors", algorithm="cfr", training_config={"device": "cpu"}) == ()
+    assert policy_store.find_policies("rock_paper_scissors", algorithm="cfr",
+                                      training_config={"total_frames": 100}) == ()
+    assert policy_store.find_policies("rock_paper_scissors", seed=8) == ()
+    assert policy_store.find_policies("rock_paper_scissors", game_config="any", training_config="any") == (published,)
+    assert policy_store.find_policies("other-game", game_config="any", training_config="any") == ()
+    assert policy_store.find_policies(EntrySpec("rock_paper_scissors")) == ()
+    assert policy_store.find_policies(EntrySpec("rock_paper_scissors"), game_config="any") == (published,)
+
+    # Selection and materialization must agree even when submitted overrides differ.
+    game = load_game("rock_paper_scissors")
+    policy = policy_store.load_policy(game, algorithm="cfr")
+    assert game.evaluate(policy)["nash_conv"] == pytest.approx(0)
+    assert published.training == explicit

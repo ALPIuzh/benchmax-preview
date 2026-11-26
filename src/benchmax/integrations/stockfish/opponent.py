@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from benchmax.core import Game, GameInstance
 from benchmax.evaluation import IncompatibleEvaluatorError, Opponent, OpponentSession
 from benchmax.integrations.openspiel.game import OpenSpielGame
+from benchmax.integrations.stockfish.install import default_executable
 from benchmax.types import Action
 
 if TYPE_CHECKING:
@@ -60,8 +61,6 @@ class StockfishOpponent(Opponent):
         except ImportError as exc:
             raise ImportError("Stockfish requires the optional dependency: pip install 'benchmax[stockfish]'") from exc
 
-        from benchmax.integrations.stockfish.install import default_executable
-
         executable = self.executable or default_executable()
         path = shutil.which(str(executable))
         if path is None:
@@ -99,15 +98,15 @@ class _StockfishSession(OpponentSession):
         """Finite search provides no exact game value."""
         return
 
-    def act(self, envs: Sequence[GameInstance], rngs: Sequence[Random]) -> list[Action]:
+    def act(self, env: GameInstance, rows: Sequence[int], rngs: Sequence[Random]) -> list[Action]:
         import chess
 
-        if len(envs) != len(rngs):
-            raise ValueError("one RNG is required per environment")
+        if len(rows) != len(rngs):
+            raise ValueError("one RNG is required per selected row")
 
         actions = []
-        for env in envs:
-            state = env.spiel_state()
+        for row in rows:
+            state = env.spiel_state(row)
             if state.is_terminal():
                 raise ValueError("Stockfish cannot act on a terminal state")
 

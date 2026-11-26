@@ -34,6 +34,23 @@ def test_resolved_configuration_cannot_be_changed_through_a_returned_dictionary(
     assert resolved.configuration["params"]["players"] == 2
 
 
+def test_resolved_entry_equality_uses_settings_but_algorithm_equality_retains_overrides() -> None:
+    from benchmax import load_algorithm
+    from benchmax.registry import _ALGORITHMS
+
+    implicit = _ALGORITHMS.resolve("cfr")
+    overrides = {"iterations": implicit.configuration["iterations"]}
+    explicit = _ALGORITHMS.resolve("cfr", **overrides)
+    assert implicit == explicit
+    assert hash(implicit) == hash(explicit)
+    assert implicit.overrides == {}
+    assert explicit.overrides == overrides
+    recipe = load_algorithm("cfr")
+    assert recipe == load_algorithm("cfr")
+    assert hash(recipe) == hash(load_algorithm("cfr"))
+    assert recipe != load_algorithm("cfr", **overrides)
+
+
 def test_loaded_game_origin_cannot_be_changed_through_returned_overrides() -> None:
     from benchmax.execution.jobs.submission import game_entry
 
@@ -126,6 +143,16 @@ def test_an_alias_is_the_provider_entry_under_a_friendlier_name() -> None:
 def test_an_alias_refuses_overrides_of_the_parameters_its_name_depends_on() -> None:
     with pytest.raises(FixedParameterError, match="board_size"):
         load_game("dark_hex_3x3", params={"board_size": 4})
+
+
+def test_null_parameters_cannot_erase_fixed_game_rules() -> None:
+    with pytest.raises(FixedParameterError, match="gameversion"):
+        load_game("abrupt_dark_hex_3x3", params=None)
+
+
+def test_null_parameters_remain_valid_without_configured_fixed_values() -> None:
+    game = load_game("openspiel.kuhn_poker", params=None)
+    assert game.params == load_game("openspiel.kuhn_poker").params
 
 
 def test_an_alias_cannot_be_pointed_at_another_game() -> None:
@@ -277,6 +304,22 @@ def test_params_never_reach_benchmax_keys_and_the_reverse() -> None:
     assert "max_episode_steps" not in game.params
 
 
+def test_tabular_evaluation_method_survives_portable_configuration():
+    from benchmax.execution.jobs.submission import game_entry
+    from benchmax.execution.specs import EntrySpec
+
+    settings = {"name": "discounted_nash_gap", "method": "policy_iteration",
+                "tolerance": 1e-8, "max_iterations": 100}
+    game = load_game("gridworld_3x3", evaluator=settings)
+    entry = EntrySpec.from_document(game_entry(game, evaluator_sensitive=True).to_document(), label="game")
+    entry.validate_resolution("game")
+    restored = load_game(entry.name, **entry.overrides)
+    assert restored.evaluator.method == "policy_iteration"
+    assert restored.evaluator.tolerance == 1e-8
+    assert restored.evaluator.max_iterations == 100
+    assert load_game("gridworld_3x3").evaluator.method == "value_iteration"
+
+
 def test_provider_parameters_stay_nested_when_names_collide(monkeypatch) -> None:
     from benchmax import config
     from benchmax.registry import _GAMES
@@ -321,17 +364,14 @@ def test_every_group_lists_without_underscore_entries() -> None:
 
 def test_a_bare_algorithm_name_is_an_alias_for_the_library_algorithm() -> None:
     pytest.importorskip("benchmarl")
-    from benchmax.training.algorithm import load_training_function
+    from benchmax.training.algorithm import load_algorithm
 
-    alias = load_training_function("mappo")
-    raw = load_training_function("benchmarl.mappo")
+    alias = load_algorithm("iql")
+    raw = load_algorithm("benchmarl.iql")
 
-    # BenchMAX ships no hyperparameters of its own: settings that suit an
-    # algorithm on one game do not suit it on another, so tuned values belong
-    # to a (game, algorithm) pair rather than to the algorithm.
-    assert alias.experiment.lr == raw.experiment.lr
-    assert list(alias.model.num_cells) == list(raw.model.num_cells)
-    assert alias.algorithm.entropy_coef == raw.algorithm.entropy_coef
+    # IQL is a plain alias for benchmarl.iql.
+    assert alias.configuration == raw.configuration
+    assert alias.backend == raw.backend == "torch"
 
 
 def test_no_algorithm_configuration_ships_hyperparameters() -> None:
@@ -351,16 +391,51 @@ def test_provider_algorithms_need_no_configuration_file() -> None:
 
     pytest.importorskip("benchmarl")
     from benchmax.integrations.benchmarl.provider import algorithm_config_class
-    from benchmax.training.algorithm import load_training_function
+    from benchmax.training.algorithm import load_algorithm
 
-    training_function = load_training_function("benchmarl.qmix")
+    algorithm = load_algorithm("benchmarl.qmix")
 
-    assert type(training_function.algorithm) is algorithm_config_class("qmix")
+    assert type(algorithm._implementation.keywords["settings"].algorithm) is algorithm_config_class("qmix")
 
 
 def test_an_unknown_provider_algorithm_is_rejected_by_the_provider() -> None:
     pytest.importorskip("benchmarl")
-    from benchmax.training.algorithm import load_training_function
+    from benchmax.training.algorithm import load_algorithm
 
     with pytest.raises(ValueError, match="unknown benchmarl algorithm"):
-        load_training_function("benchmarl.not_an_algorithm")
+        load_algorithm("benchmarl.not_an_algorithm")
+
+
+def test_grouped_provider_entries_preserve_resolution_and_discovery(tmp_path, monkeypatch):
+    from benchmax import config
+    from benchmax.registry import _GAMES
+
+    monkeypatch.setattr(config, "_group_directory", lambda group: tmp_path)
+    individual = tmp_path / "openspiel" / "kuhn_poker.yaml"
+    individual.parent.mkdir()
+    declaration = "max_episode_steps: 12\n_fixed_: [max_episode_steps]\n"
+    individual.write_text(declaration)
+    expected = _GAMES.resolve("openspiel.kuhn_poker").configuration
+    individual.unlink()
+    (tmp_path / "openspiel.yaml").write_text("kuhn_poker:\n  " + declaration.replace("\n", "\n  "))
+
+    assert _GAMES.resolve("openspiel.kuhn_poker").configuration == expected
+    assert list_names("game") == ["openspiel.kuhn_poker"]
+    assert config.entry_definition("game", "openspiel.kuhn_poker").max_episode_steps == 12
+    for key in ("spiel_name", "max_episode_steps"):
+        with pytest.raises(FixedParameterError, match=key):
+            _GAMES.resolve("openspiel.kuhn_poker", **{key: "changed"})
+
+    individual.write_text(declaration)
+    with pytest.raises(ValueError, match="both grouped and individual"):
+        _GAMES.resolve("openspiel.kuhn_poker")
+
+
+@pytest.mark.parametrize("declaration", ["kuhn_poker: false", "2048: {}"])
+def test_grouped_provider_entries_reject_ambiguous_shapes(tmp_path, monkeypatch, declaration):
+    from benchmax import config
+
+    monkeypatch.setattr(config, "_group_directory", lambda group: tmp_path)
+    (tmp_path / "openspiel.yaml").write_text(declaration)
+    with pytest.raises(TypeError, match="string entry names to configuration mappings"):
+        list_names("game")

@@ -9,10 +9,15 @@ import pytest
 from benchmax import PolicyProfile, load_game
 from benchmax.execution import AdapterTarget, Job, LocalTarget, Target
 from benchmax.execution.artifacts.results import WorkloadResult
-from benchmax.execution.specs import EntrySpec, EvaluationSpec, TrainingSpec, _ArtifactMetadata
+from benchmax.execution.specs import EvaluationSpec, TrainingSpec, _ArtifactMetadata
 from benchmax.execution.targets.service import JobError, _JobDeadline
 from benchmax.training import train
 from tests.execution.jobs._helpers import _Service
+
+
+def _saved_policy(tmp_path: Path) -> Path:
+    game = load_game("rock_paper_scissors")
+    return train(game, "cfr", iterations=1, seed=7).save(tmp_path / "policy").path
 
 
 def test_job_cannot_be_constructed_from_private_execution_payloads() -> None:
@@ -28,8 +33,7 @@ def test_job_deadline_rejects_invalid_timeouts(timeout):
 
 def test_training_and_evaluation_return_the_same_deferred_job_class(tmp_path: Path) -> None:
     game = load_game("rock_paper_scissors")
-    policy = tmp_path / "policy.json"
-    policy.write_text("{}", encoding="utf-8")
+    policy = _saved_policy(tmp_path)
 
     training = train(game, seed=7, submit=True, output=tmp_path / "training.json")
     evaluation = game.evaluate(policy, submit=True, output=tmp_path / "evaluation.json")
@@ -52,6 +56,43 @@ def test_relative_output_is_owned_by_the_calling_directory(tmp_path: Path, monke
     assert job.output == tmp_path / "training.json"
 
 
+def test_job_config_records_the_worker_choice_without_changing_the_request(tmp_path, monkeypatch):
+    from benchmax.execution.jobs import workload
+    from benchmax.execution.targets.local import LocalJobService
+    from benchmax.execution.targets.local.attempt import run_local_attempt
+    from benchmax.registry import _ALGORITHMS
+
+    service = LocalJobService(tmp_path / "runs", launcher=lambda *args: None)
+    monkeypatch.setattr(LocalTarget, "service", lambda self: service)
+    build = Mock()
+    monkeypatch.setattr(_ALGORITHMS, "load", build)
+    write = Mock(return_value=_ArtifactMetadata("policy/manifest.json", "0" * 64))
+    monkeypatch.setattr(workload, "write_policy", write)
+    job = train(load_game("rock_paper_scissors"), "ippo", backend="auto", seed=7, submit=True)
+    request = job.to_document()
+    assert job.config == request
+    assert request["algorithm"]["resolved"]["backend"] == "auto"
+
+    def execute(game, create, *, seed, steps, monitor):
+        assert monitor is None
+        assert job.config["algorithm"]["resolved"]["backend"] == "torch"
+        return PolicyProfile(lambda *args: None)
+
+    monkeypatch.setattr("benchmax.training.execution.execute_training", execute)
+    job.run()
+    build.assert_not_called()
+    result = run_local_attempt(job.id, runs=service._runs)
+    build.assert_called_once()
+    assert build.call_args.kwargs["backend"] == "torch"
+    assert result["workload_digest"] == TrainingSpec.from_document(request).digest
+    assert job.to_document() == request
+    assert job.config["algorithm"]["overrides"]["backend"] == "auto"
+    assert write.call_args.args[1].to_document() == job.config
+    assert Job.open(job.id).config == job.config
+    job.config["algorithm"]["resolved"]["backend"] = "changed"
+    assert job.config["algorithm"]["resolved"]["backend"] == "torch"
+
+
 def test_run_binds_one_target_and_result_returns_the_domain_value(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -60,8 +101,7 @@ def test_run_binds_one_target_and_result_returns_the_domain_value(
     service = _Service()
     monkeypatch.setattr(job_module, "resolve_job_service", lambda target: service)
     game = load_game("rock_paper_scissors")
-    policy = tmp_path / "policy.json"
-    policy.write_text("{}", encoding="utf-8")
+    policy = _saved_policy(tmp_path)
     output = tmp_path / "evaluation.json"
     job = game.evaluate(policy, submit=True, output=output)
 
@@ -95,8 +135,7 @@ def test_target_is_a_shortcut_for_running_the_created_job(tmp_path: Path, monkey
 
     monkeypatch.setattr(job_module, "resolve_job_service", resolve)
     game = load_game("rock_paper_scissors")
-    policy = tmp_path / "policy.json"
-    policy.write_text("{}", encoding="utf-8")
+    policy = _saved_policy(tmp_path)
 
     training = train(game, seed=7, submit=True, target="test://gpu")
     evaluation = game.evaluate(policy, submit=True, target="test://cpu")
@@ -109,8 +148,7 @@ def test_target_is_a_shortcut_for_running_the_created_job(tmp_path: Path, monkey
 
 def test_target_requires_job_mode(tmp_path: Path) -> None:
     game = load_game("rock_paper_scissors")
-    policy = tmp_path / "policy.json"
-    policy.write_text("{}", encoding="utf-8")
+    policy = _saved_policy(tmp_path)
 
     with pytest.raises(ValueError, match="target selects where a submitted job runs"):
         train(game, target="local")
@@ -125,8 +163,7 @@ def test_unstarted_job_can_be_audited_but_not_awaited(tmp_path: Path, monkeypatc
     service = _Service()
     monkeypatch.setattr(job_module, "resolve_job_service", lambda target: service)
     game = load_game("rock_paper_scissors")
-    policy = tmp_path / "policy.json"
-    policy.write_text("{}", encoding="utf-8")
+    policy = _saved_policy(tmp_path)
     job = game.evaluate(policy, submit=True)
 
     report = job.audit(target="local")
@@ -144,8 +181,7 @@ def test_job_preserves_the_exact_loaded_game_configuration(tmp_path: Path, monke
     service = _Service()
     monkeypatch.setattr(job_module, "resolve_job_service", lambda target: service)
     game = load_game("rock_paper_scissors", max_episode_steps=2)
-    policy = tmp_path / "policy.json"
-    policy.write_text("{}", encoding="utf-8")
+    policy = _saved_policy(tmp_path)
 
     game.evaluate(policy, submit=True).run()
 
@@ -164,8 +200,7 @@ def test_submitted_named_evaluator_is_part_of_the_portable_game_configuration(
     service = _Service()
     monkeypatch.setattr(job_module, "resolve_job_service", lambda target: service)
     game = load_game("rock_paper_scissors", evaluator=None)
-    policy = tmp_path / "policy.json"
-    policy.write_text("{}", encoding="utf-8")
+    policy = _saved_policy(tmp_path)
 
     game.evaluate(policy, evaluator="matrix", submit=True).run()
 
@@ -252,7 +287,7 @@ def test_remote_adapter_can_stage_inputs_without_exposing_remote_paths(
         def submit(self, workload, *, output=None):
             assert isinstance(workload, EvaluationSpec)
             local_policy = Path(workload.policy.uri)
-            assert local_policy.read_bytes() == b"{}"
+            assert local_policy.read_bytes() == policy_bytes
             self.staged = EvaluationSpec(
                 workload.game, _ArtifactMetadata(f"artifact://sha256/{workload.policy.digest}", workload.policy.digest)
             )
@@ -269,8 +304,8 @@ def test_remote_adapter_can_stage_inputs_without_exposing_remote_paths(
             return lambda target: remote
 
     monkeypatch.setattr(service_module, "entry_points", lambda **kwargs: [EntryPoint()])
-    policy = tmp_path / "policy.json"
-    policy.write_bytes(b"{}")
+    policy = _saved_policy(tmp_path)
+    policy_bytes = policy.read_bytes()
     game = load_game("rock_paper_scissors")
     job = game.evaluate(policy, submit=True)
 
@@ -293,27 +328,24 @@ def test_evaluate_rejects_unsupported_policy_types_at_entry(policy) -> None:
 
 @pytest.mark.parametrize("as_string", [False, True])
 def test_evaluation_pins_a_path_lazily_in_its_creation_directory(tmp_path, monkeypatch, as_string) -> None:
-    from benchmax.execution.jobs import submission
+    from benchmax.training import train
 
     monkeypatch.chdir(tmp_path)
-    pin = Mock(wraps=submission.pin_policy)
-    monkeypatch.setattr(submission, "pin_policy", pin)
-    policy = tmp_path / "policy.json"
-    source = policy.name if as_string else Path(policy.name)
-    job = load_game("rock_paper_scissors").evaluate(source, submit=True, output="evaluation.json")
+    policy = tmp_path / "saved" / "manifest.json"
+    relative = policy.relative_to(tmp_path)
+    source = str(relative) if as_string else relative
+    game = load_game("rock_paper_scissors")
+    job = game.evaluate(source, submit=True, output="evaluation.json")
     assert job.state == "created"
     assert not policy.exists()
-    pin.assert_not_called()
-    policy.write_text("{}")
+    train(game, "cfr", iterations=1).save(tmp_path / "saved")
     elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    (elsewhere / policy.name).write_text('{"wrong": true}')
+    (elsewhere / "saved").mkdir(parents=True)
+    (elsewhere / relative).write_text('{"wrong": true}')
     monkeypatch.chdir(elsewhere)
     document = job.to_document()
     assert document["policy"]["uri"] == str(policy.resolve())
     assert document["policy"]["digest"]
-    pin.assert_called_once_with(policy, output=tmp_path / "evaluation.json",
-                                game=EntrySpec.from_document(document["game"], label="game"))
 
 
 def test_deferred_sweep_captures_each_nested_configuration() -> None:
@@ -349,3 +381,13 @@ def test_adapter_results_are_validated_before_loading(invalid, monkeypatch) -> N
             load()
 
     loader.assert_not_called()
+
+
+def test_submitted_evaluation_rejects_an_empty_policy_document(tmp_path):
+    from benchmax.execution.artifacts.policies import ArtifactError
+
+    policy = tmp_path / "empty.json"
+    policy.write_text("{}")
+    job = load_game("rock_paper_scissors").evaluate(policy, submit=True)
+    with pytest.raises(ArtifactError, match="expected a policy manifest"):
+        job.to_document()

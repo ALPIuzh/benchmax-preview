@@ -110,6 +110,7 @@ class SlurmTarget(Target):
 
     @property
     def transfer_limit_bytes(self) -> int:
+        """``transfer_limit_mb`` in bytes (MiB), the largest policy transferred to or from the execution host."""
         return self.transfer_limit_mb * 1024**2
 
     def to_document(self) -> dict[str, Any]:

@@ -1,5 +1,6 @@
 import sys
 from collections.abc import Mapping
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -8,6 +9,7 @@ from benchmax import PolicyProfile, load_game
 from benchmax.evaluation import IncompatibleEvaluatorError
 from benchmax.execution.worker import InProcessRuntime, PolicyProfileOracle, use_evaluation_runtime
 from benchmax.integrations.exp_a_spiel import ExpASpielEvaluator
+from benchmax.integrations.exp_a_spiel import evaluation as native_evaluation
 from benchmax.integrations.exp_a_spiel import kernel as exp_a_spiel_kernel
 from benchmax.integrations.exp_a_spiel.kernel import evaluate_exact_with_oracle
 
@@ -188,19 +190,28 @@ def test_native_evaluator_rejects_wrong_game_semantics_when_evaluation_starts(
     (
         ({"obstype": "reveal-numturns"}, "obstype='reveal-numturns'"),
         ({"board_size": 4}, "board_size=4"),
+        ({"board_size": 4, "num_rows": 3, "num_cols": 3}, None),
     ),
 )
-def test_native_dark_hex_rejects_observation_and_board_variants(
+def test_native_dark_hex_checks_effective_board_and_observations(
     params: dict[str, str | int],
-    requirement: str,
+    requirement: str | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     game = load_game("openspiel.dark_hex", params=params)
+    evaluator = game.evaluator
+    traverser = SimpleNamespace(**evaluator._traverser_metadata())
+    monkeypatch.setattr(native_evaluation, "_traverser_type", lambda _: traverser)
 
-    with pytest.raises(IncompatibleEvaluatorError, match=requirement):
-        game.evaluate(lambda p, o, a, m: m.astype(float) / m.shape[1])
+    if requirement is None:
+        evaluator._validate_game(game)
+    else:
+        with pytest.raises(IncompatibleEvaluatorError, match=requirement):
+            game.evaluate(lambda p, o, a, m: m.astype(float) / m.shape[1])
+    assert evaluator._supports(game) is (requirement is None)
 
 
-def test_native_contract_rejects_unknown_and_unrepresentable_traversers() -> None:
+def test_native_evaluator_rejects_unknown_and_unrepresentable_traversers() -> None:
     unknown = load_game(
         "dark_hex_3x3",
         evaluator={"_use_": "exp_a_spiel", "traverser": "NotATraverser"},

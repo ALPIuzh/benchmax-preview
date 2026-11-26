@@ -10,7 +10,10 @@ function groupApiMembers() {
       const group = document.createElement("details");
       group.className = "api-members";
       const summary = document.createElement("summary");
-      summary.textContent = label;
+      const count = document.createElement("span");
+      count.className = "api-count";
+      count.textContent = members.length;
+      summary.append(label, count);
       group.append(summary);
       members[0].before(group);
       members.forEach((member) => group.append(member));

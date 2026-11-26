@@ -12,7 +12,8 @@ and prints the policy/result manifest. `--submit` creates and runs the identical
 job but prints its durable ID immediately instead of calling `result()`.
 `--audit` gathers configuration, provider, and machine evidence without running
 the workload. Its 45-second budget is advisory, and slow provider calls are not
-interrupted.
+interrupted. It reports host CPU/RAM and process CPU affinity separately, and
+does not measure GPU utilization or process memory limits.
 
 `--input` accepts either a versioned workload JSON document or the audited-spec
 envelope produced by `--audit --output`. It cannot be mixed with domain arguments.
@@ -59,7 +60,7 @@ benchmax store info --use local:./policies
 benchmax store show --use huggingface:owner/bucket/experiments/run-1
 ```
 
-Both commands default to the configured reference store (`BENCHMAX_REFERENCE_BUCKET`).
+Both commands default to the public `ALPIuzh/benchmax-preview` reference store. Set `BENCHMAX_REFERENCE_BUCKET` to override it.
 `--use` selects another store: `local:./policies` is relative to the current directory,
 `local:/absolute/path` is absolute, and `huggingface:owner/bucket[/prefix]` selects a bucket collection.
 Use your saved Hugging Face login or `HF_TOKEN` for authentication.

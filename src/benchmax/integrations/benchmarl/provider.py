@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from benchmax.integrations.benchmarl import algorithm_config_class
 
-if TYPE_CHECKING:
-    from benchmarl.algorithms.common import AlgorithmConfig
+__all__ = ["algorithm_config_class", "available_entries", "base_config"]
 
 _TRAINING_TARGET = "benchmax.integrations.benchmarl.training.build_training_function"
 
@@ -16,7 +15,7 @@ def base_config(entry: str) -> dict[str, object]:
     No parameters are set, so the result is the algorithm exactly as
     BenchMARL defines it, untouched by BenchMAX's tuning.
 
-    The provider validates the name when it builds the training function on the
+    The provider validates the name when it builds algorithm settings on the
     execution target, so resolving a job does not depend on that runtime.
     """
 
@@ -29,22 +28,6 @@ def base_config(entry: str) -> dict[str, object]:
         "name": entry,
         "_fixed_": ["provider", "name"],
     }
-
-
-def algorithm_config_class(name: str) -> type[AlgorithmConfig]:
-    """Return BenchMARL's configuration class for an algorithm name.
-
-    Raises:
-        ValueError: If BenchMARL has no algorithm with that name.
-    """
-
-    from benchmarl.algorithms import algorithm_config_registry
-
-    try:
-        return algorithm_config_registry[name]
-    except KeyError as error:
-        available = ", ".join(sorted(algorithm_config_registry))
-        raise ValueError(f"unknown benchmarl algorithm {name!r}; available: {available}") from error
 
 
 def available_entries() -> list[str]:

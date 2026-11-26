@@ -11,13 +11,20 @@ class LowestAction:
     def __init__(self, *, is_perfect=False, value=None):
         self.is_perfect, self.value = is_perfect, value
         self.opened = self.closed = 0
+        self.trajectories = {}
 
     def open(self, game):
         self.opened += 1
         return self
 
-    def act(self, envs, rngs):
-        return [min(env.spiel_state().legal_actions()) for env in envs]
+    def act(self, env, rows, rngs):
+        moves = []
+        for row, rng in zip(rows, rngs, strict=True):
+            state = env.spiel_state(row)
+            move = min(state.legal_actions())
+            self.trajectories.setdefault(rng, []).append((state.history(), move))
+            moves.append(move)
+        return moves
 
     def game_value(self):
         return self.value
@@ -36,9 +43,11 @@ def uniform(player, observations, actions, mask):
     return mask / mask.sum(axis=1, keepdims=True)
 
 
-def test_matches_are_per_seat_and_close_the_session():
+def test_matches_are_per_seat_and_close_the_session(track_environments):
     opponent = LowestAction()
-    result = OpponentEvaluator(opponent=opponent, episodes=3).evaluate(load_game("openspiel.tic_tac_toe"), lowest)
+    game = load_game("openspiel.tic_tac_toe")
+    opened = track_environments(game)
+    result = OpponentEvaluator(opponent=opponent, episodes=3, batch_size=2).evaluate(game, lowest)
     assert result["expected_returns"] == {0: 1, 1: -1}
     assert result["win_rates"] == {0: 1, 1: 0}
     assert result["draw_rates"] == {0: 0, 1: 0}
@@ -46,6 +55,7 @@ def test_matches_are_per_seat_and_close_the_session():
     assert result["return_standard_errors"] == {0: 0, 1: 0}
     assert "solver_exploitability" not in result
     assert (opponent.opened, opponent.closed) == (1, 1)
+    assert [env.close.call_count for env in opened] == [1] * 4
 
 
 @pytest.mark.parametrize("perfect,value,has_bound", [(False, {0: 0, 1: 0}, False), (True, None, False),
@@ -62,22 +72,28 @@ def test_bounds_require_both_guarantees(perfect, value, has_bound):
         assert result["solver_exploitability_standard_error"] == 0
 
 
-def test_seed_is_independent_of_batch_size():
-    game = load_game("openspiel.tic_tac_toe")
+@pytest.mark.parametrize("name", ["openspiel.tic_tac_toe", "kuhn_poker"])
+def test_seed_is_independent_of_batch_size(name):
+    game = load_game(name)
     def run(seed, batch_size):
-        evaluator = OpponentEvaluator(opponent=LowestAction(), episodes=20, seed=seed, batch_size=batch_size)
-        return evaluator.evaluate(game, uniform)
-    assert run(1, 1) == run(1, 16)
+        opponent = LowestAction()
+        evaluator = OpponentEvaluator(opponent=opponent, episodes=7, seed=seed, batch_size=batch_size)
+        result = evaluator.evaluate(game, uniform)
+        return result, sorted(opponent.trajectories.values())
+    assert run(1, 1) == run(1, 3) == run(1, 16)
     assert run(1, 1) != run(2, 1)
 
 
-def test_policy_failure_releases_opponent():
+def test_policy_failure_releases_opponent_and_environment(track_environments):
     opponent = LowestAction()
+    game = load_game("openspiel.tic_tac_toe")
+    opened = track_environments(game)
     def broken(*args):
         raise RuntimeError("policy failed")
     with pytest.raises(RuntimeError, match="policy failed"):
-        OpponentEvaluator(opponent=opponent, episodes=2).evaluate(load_game("openspiel.tic_tac_toe"), broken)
+        OpponentEvaluator(opponent=opponent, episodes=2).evaluate(game, broken)
     assert opponent.closed == 1
+    assert [env.close.call_count for env in opened] == [1]
 
 
 @pytest.mark.parametrize("settings", [{"seats": [9]}, {"seats": [0, 0]}, {"episodes": 1}, {"batch_size": 0}])

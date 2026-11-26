@@ -84,11 +84,11 @@ def test_a_missing_evaluator_warns_before_training() -> None:
         game.evaluate(lambda p, o, a, m: np.ones_like(m, dtype=float) / m.shape[1])
 
 
-def test_a_directly_assigned_evaluator_is_synchronous_only() -> None:
+def test_submitted_evaluation_rejects_an_attached_evaluator_instance() -> None:
     game = load_game("rock_paper_scissors", evaluator=None)
     game.evaluator = MatrixEvaluator()
 
-    with pytest.raises(JobError, match="load the game with evaluator="):
+    with pytest.raises(JobError, match="submit=False"):
         game.evaluate(lambda p, o, a, m: m.astype(float) / m.shape[1], submit=True)
 
 
@@ -128,7 +128,7 @@ def test_a_named_evaluator_accepts_a_custom_game() -> None:
 def test_a_one_off_evaluator_is_not_implicitly_serialized() -> None:
     game = load_game("rock_paper_scissors", evaluator=None)
 
-    with pytest.raises(ValueError, match="only be used for synchronous"):
+    with pytest.raises(ValueError, match="submit=False"):
         game.evaluate(lambda p, o, a, m: m.astype(float) / m.shape[1], evaluator=MatrixEvaluator(), submit=True)
 
 

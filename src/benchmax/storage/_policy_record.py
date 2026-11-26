@@ -4,11 +4,13 @@ from __future__ import annotations  # noqa: I001
 
 import json
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
 import msgspec
 
+from benchmax.core import Game
 from benchmax.execution.artifacts.policies import ArtifactError, resolve_policy_artifact, validate_policy_manifest
+from benchmax.execution.jobs.submission import game_entry
 from benchmax.execution.specs import EntrySpec, TrainingSpec, _ArtifactMetadata, workload_from_document
 from benchmax.release import LibraryRelease
 from benchmax.storage._model import (
@@ -16,24 +18,11 @@ from benchmax.storage._model import (
 )
 from benchmax.utils.json import JsonObject
 
-if TYPE_CHECKING:
-    from benchmax.core import Game
-
-
-def _game_document(game: EntrySpec) -> JsonObject:
-    # Evaluators do not affect the policy's game or training interface. The
-    # portability layer deliberately saves training games with evaluator=None.
-    document = game.to_document()
-    document["overrides"].pop("evaluator", None)
-    if document["resolved"] is not None:
-        document["resolved"].pop("evaluator", None)
-    return document
-
 
 def _configuration_document(training: TrainingSpec) -> JsonObject:
     document = training.to_document()
     del document["seed"]
-    document["game"] = _game_document(training.game)
+    document["game"] = training.game.to_document(exclude_settings=("evaluator",))
     return document
 
 
@@ -147,7 +136,7 @@ class _PolicyRecord(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fi
 def _policy_dimensions(record: _PolicyRecord) -> dict[str, str]:
     training = record.training
     return {
-        "game": _identity(_game_document(training.game)),
+        "game": _identity(training.game.to_document(exclude_settings=("evaluator",))),
         "algorithm": _identity(training.algorithm.to_document()),
         "configuration": _identity(_configuration_document(training)),
         "workload": training.digest,
@@ -162,9 +151,6 @@ def _game_entry(game: Game | EntrySpec | str) -> EntrySpec:
         return game
     if isinstance(game, str):
         return EntrySpec.create("game", game)
-    from benchmax.core import Game
-    from benchmax.execution.jobs.submission import game_entry
-
     if not isinstance(game, Game):
         raise TypeError("game must be a Game, EntrySpec, or registered game name")
     return game_entry(game)

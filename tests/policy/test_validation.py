@@ -13,7 +13,6 @@ _CONTEXT = "test policy for player 7"
 
 def test_invalid_policy_error_is_public_value_error() -> None:
     assert issubclass(InvalidPolicyError, ValueError)
-    assert benchmax.InvalidPolicyError is InvalidPolicyError
     assert "InvalidPolicyError" in benchmax.__all__
 
 

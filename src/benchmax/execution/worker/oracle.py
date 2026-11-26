@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from benchmax.arrays import to_numpy
 from benchmax.policy import PolicyProfile
 from benchmax.types import ActionSpace, Player
 
@@ -90,4 +91,4 @@ class PolicyProfileOracle(PolicyOracle):
         probabilities = self._policy_profile(
             batch.player, batch.observations, batch.action_space, batch.legal_action_mask
         )
-        np.copyto(batch.probabilities, probabilities, casting="same_kind")
+        np.copyto(batch.probabilities, to_numpy(probabilities), casting="same_kind")

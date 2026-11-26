@@ -7,12 +7,15 @@ from __future__ import annotations
 
 import importlib
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from importlib.resources import files
 from importlib.resources.abc import Traversable
 from typing import Any, Generic, TypeAlias, TypeVar
 
+from hydra.errors import InstantiationException
+from hydra.utils import get_class, instantiate
 from omegaconf import DictConfig, OmegaConf
 
 from benchmax.providers import PROVIDERS
@@ -69,44 +72,57 @@ _ALIASES_ENTRY = "_aliases"
 T = TypeVar("T")
 
 
+def _entry_json(
+    name: str, overrides: Mapping[str, ConfigValue] | None, configuration: Mapping[str, ConfigValue] | None
+) -> tuple[str, str | None]:
+    """Validate and freeze entry data without consulting installed providers."""
+    if not isinstance(name, str) or not name:
+        raise ValueError("entry name must be a non-empty string")
+
+    settings = canonical_json({} if overrides is None else overrides)
+    snapshot = None if configuration is None else canonical_json(configuration)
+    return settings, snapshot
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class ResolvedEntry:
-    """Canonical, non-executable snapshot of one configured entry.
+    """Immutable resolved settings with original overrides retained for reconstruction.
 
-    ``configuration`` is retained for identity and compatibility checks. Code
-    always instantiates through its local, allow-listed :class:`ConfigGroup`
-    and never trusts an import target supplied by a workload document.
+    Construction validates names and finite JSON mappings without loading a provider.
+    Configuration resolution and implementation-specific checks belong to ConfigGroup.
+    Equality compares effective settings; overrides retain exact provenance.
+    Instantiation always uses the local, allow-listed :class:`ConfigGroup`,
+    never an import target supplied by a workload document.
     """
 
     group: str
     name: str
     _configuration_json: str = field(repr=False)
+    _overrides_json: str = field(repr=False, compare=False)
 
-    def __init__(self, group: str, name: str, configuration: Mapping[str, ConfigValue]) -> None:
+    def __init__(
+        self, group: str, name: str, configuration: Mapping[str, ConfigValue],
+        *, overrides: Mapping[str, ConfigValue] | None = None
+    ) -> None:
+        if not isinstance(group, str) or not group:
+            raise ValueError("entry group must be a non-empty string")
+        if not isinstance(configuration, Mapping):
+            raise TypeError("resolved configuration must be a mapping")
+
+        settings, snapshot = _entry_json(name, overrides, configuration)
         object.__setattr__(self, "group", group)
         object.__setattr__(self, "name", name)
-        object.__setattr__(self, "_configuration_json", canonical_json(configuration))
+        object.__setattr__(self, "_configuration_json", snapshot)
+        object.__setattr__(self, "_overrides_json", settings)
 
     @property
     def configuration(self) -> dict[str, ConfigValue]:
         """Return a detached copy of the configuration used to build this entry."""
         return json.loads(self._configuration_json)
 
-
-@dataclass(frozen=True, slots=True, init=False)
-class _EntryOrigin:
-    """Exact registered configuration behind one instantiated object."""
-
-    resolved: ResolvedEntry
-    _overrides_json: str = field(repr=False)
-
-    def __init__(self, resolved: ResolvedEntry, overrides: Mapping[str, ConfigValue]) -> None:
-        object.__setattr__(self, "resolved", resolved)
-        object.__setattr__(self, "_overrides_json", canonical_json(overrides))
-
     @property
     def overrides(self) -> dict[str, ConfigValue]:
-        """Return a detached copy of the original caller's overrides."""
+        """Return original overrides for reconstruction and exact workload provenance."""
         return json.loads(self._overrides_json)
 
 
@@ -121,9 +137,13 @@ def _group_directory(group: str) -> Traversable:
 def _read_entry(group: str, name: str) -> DictConfig | None:
     """Read the file backing one entry, or return ``None`` if there is none.
 
-    A dotted name addresses a provider subdirectory, so ``openspiel.dark_hex``
-    is ``game/openspiel/dark_hex.yaml``.
+    Provider entries may live in ``<group>/<provider>.yaml`` under their entry
+    name or individually in ``<group>/<provider>/<entry>.yaml``, but not both.
     """
+
+    pattern = r"[A-Za-z0-9_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_][A-Za-z0-9_-]*)*"
+    if not isinstance(name, str) or re.fullmatch(pattern, name) is None:
+        raise ValueError(f"invalid {group} configuration name {name!r}")
 
     *directories, leaf = name.split(".")
     entry = _group_directory(group)
@@ -132,7 +152,30 @@ def _read_entry(group: str, name: str) -> DictConfig | None:
         entry = entry.joinpath(part)
 
     entry = entry.joinpath(f"{leaf}.yaml")
-    return _read(entry, f"{group}/{name}") if entry.is_file() else None
+    provider, separator, remainder = name.partition(".")
+    bundled = (_provider_entries(group, provider) or {}).get(remainder) if separator else None
+    if entry.is_file():
+        if bundled is not None:
+            raise ValueError(f"{group} configuration {name!r} is defined in both grouped and individual files")
+        return _read(entry, f"{group}/{name}")
+
+    return bundled
+
+
+def _provider_entries(group: str, provider: str) -> DictConfig | None:
+    """Read grouped declarations without importing the provider runtime."""
+    path = _group_directory(group).joinpath(f"{provider}.yaml")
+    if provider not in PROVIDERS or not path.is_file():
+        return None
+
+    entries = _read(path, f"{group}/{provider}")
+    if "_target_" in entries:
+        return None  # A standalone entry may share a provider name, e.g. evaluator/exp_a_spiel.yaml.
+
+    for name, config in entries.items():
+        if not isinstance(name, str) or not isinstance(config, DictConfig):
+            raise TypeError(f"{group}/{provider}.yaml must map string entry names to configuration mappings")
+    return entries
 
 
 def _read(entry: Traversable, label: str) -> DictConfig:
@@ -182,11 +225,12 @@ def list_names(group: str) -> list[str]:
     """
 
     directory = _group_directory(group)
-    names = {
-        entry.name.removesuffix(".yaml")
-        for entry in directory.iterdir()
-        if entry.name.endswith(".yaml") and not entry.name.startswith("_")
-    }
+    names: set[str] = set()
+    for entry in directory.iterdir():
+        if entry.name.endswith(".yaml") and not entry.name.startswith("_"):
+            name = entry.name.removesuffix(".yaml")
+            grouped = _provider_entries(group, name)
+            names |= {name} if grouped is None else {f"{name}.{leaf}" for leaf in grouped}
 
     for provider in directory.iterdir():
         if provider.is_dir() and not provider.name.startswith("_"):
@@ -200,6 +244,16 @@ def list_names(group: str) -> list[str]:
     return sorted(names)
 
 
+def _selects_named_evaluators(values: Mapping) -> bool:
+    """Identify labelled selections while preserving options for the current evaluator."""
+    names = set(list_names("evaluator"))
+    return any(
+        isinstance(value, str) and value in names
+        or isinstance(value, Mapping) and any(key in value for key in (_USE_KEY, "name", "_target_"))
+        for value in values.values()
+    )
+
+
 def _provider_defaults(group: str, provider_name: str, entry: str) -> DictConfig:
     """Return the structural configuration for one provider entry."""
 
@@ -209,10 +263,11 @@ def _provider_defaults(group: str, provider_name: str, entry: str) -> DictConfig
         known = ", ".join(sorted(PROVIDERS))
         raise ValueError(f"unknown provider {provider_name!r}; known providers: {known}") from error
 
-    if provider.implementation is None or group not in provider.supplies:
+    implementation = provider.implementation_for(group)
+    if implementation is None:
         raise ValueError(f"the {provider_name!r} provider does not supply {group} entries")
 
-    module = importlib.import_module(provider.implementation)
+    module = importlib.import_module(implementation)
     return OmegaConf.create(module.base_config(entry))
 
 
@@ -313,6 +368,17 @@ def _as_configuration(overrides: Mapping[str, Any]) -> dict[str, Any]:
     return keys
 
 
+def _check_override_controls(value):
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if isinstance(key, str) and key.startswith("_") and key != _USE_KEY:
+                raise ValueError(f"loader control {key!r} cannot be supplied as an override")
+            _check_override_controls(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _check_override_controls(item)
+
+
 def _check_fixed(name: str, config: DictConfig, overrides: Mapping[str, Any]) -> None:
     """Refuse overrides of anything the entry's name depends on.
 
@@ -322,8 +388,11 @@ def _check_fixed(name: str, config: DictConfig, overrides: Mapping[str, Any]) ->
 
     clashing = set(config.get(_FIXED_KEY) or ()) & set(overrides)
     parameters = overrides.get(_PARAMS_KEY)
-    if isinstance(parameters, Mapping):
-        clashing |= set(config.get(_FIXED_PARAMS_KEY) or ()) & set(parameters)
+    fixed_parameters = set(config.get(_FIXED_PARAMS_KEY) or ())
+    if _PARAMS_KEY in overrides and not isinstance(parameters, Mapping):
+        clashing |= fixed_parameters
+    elif isinstance(parameters, Mapping):
+        clashing |= fixed_parameters & set(parameters)
 
     if clashing:
         raise FixedParameterError(
@@ -385,8 +454,6 @@ class ConfigGroup(Generic[T]):
         """The type this group builds, imported on first use."""
 
         if isinstance(self._builds, str):
-            from hydra.utils import get_class
-
             self._builds = get_class(self._builds)
 
         return self._builds
@@ -396,28 +463,32 @@ class ConfigGroup(Generic[T]):
         return list_names(self.group)
 
     def _resolve_references(self, config: DictConfig) -> DictConfig:
-        """Replace group references with the configurations they name."""
+        """Replace registered references, including named evaluator mappings."""
 
-        for key, group in self.references.items():
-            value = config.get(key)
-
+        def resolve(value, group):
             if isinstance(value, str):
-                referenced = _resolve(group, value)
-                label = value
-            elif isinstance(value, DictConfig) and (_USE_KEY in value or "name" in value):
-                # Public named references carry settings in portable workloads;
-                # _use_ remains the configuration-file shorthand.
+                return _arguments(_resolve(group, value), value)
+            if isinstance(value, DictConfig) and (_USE_KEY in value or "name" in value):
                 selector = _USE_KEY if _USE_KEY in value else "name"
                 label = str(value[selector])
-                overrides = {
-                    name: item for name, item in value.items() if name != selector
-                }
-                referenced = _layer(_resolve(group, label), OmegaConf.create(overrides))
-            else:
-                continue
+                overrides = {name: item for name, item in value.items() if name != selector}
+                return _arguments(_layer(_resolve(group, label), OmegaConf.create(overrides)), label)
+            if group == "evaluator" and isinstance(value, DictConfig) and "_target_" not in value:
+                if not value or any(not isinstance(name, str) or not name.strip() for name in value):
+                    raise ValueError("named evaluators require nonempty labels")
+                resolved = {}
+                for name, selection in value.items():
+                    if not isinstance(selection, str) and not (
+                        isinstance(selection, DictConfig) and any(key in selection for key in (_USE_KEY, "name", "_target_"))
+                    ):
+                        raise ValueError("each named evaluator requires a registered name or configuration")
+                    resolved[name] = resolve(selection, group)
+                return OmegaConf.create(resolved)
+            return value
 
-            config[key] = _arguments(referenced, label)
-
+        for key, group in self.references.items():
+            if key in config:
+                config[key] = resolve(config[key], group)
         return config
 
     def load(self, name: str, **overrides: ConfigValue) -> T:
@@ -448,7 +519,7 @@ class ConfigGroup(Generic[T]):
         """Build an entry and return the exact structural snapshot used."""
 
         prepared = self._prepare_named(name, overrides)
-        return self._instantiate(prepared, label=name), self._snapshot(prepared, name=name)
+        return self._instantiate(prepared, label=name), self._snapshot(prepared, name=name, overrides=overrides)
 
     def resolve(self, name: str, **overrides: ConfigValue) -> ResolvedEntry:
         """Resolve an entry to structural arguments without instantiating it.
@@ -458,19 +529,22 @@ class ConfigGroup(Generic[T]):
         identity and environment-drift checks, but is not an executable config.
         """
 
-        prepared = self._prepare_named(name, overrides)
-        return self._snapshot(prepared, name=name)
+        return self._snapshot(self._prepare_named(name, overrides), name=name, overrides=overrides)
 
-    def _snapshot(self, prepared: DictConfig, *, name: str) -> ResolvedEntry:
+    def _snapshot(self, prepared: DictConfig, *, name: str, overrides: Mapping[str, ConfigValue]) -> ResolvedEntry:
         value = OmegaConf.to_container(prepared, resolve=True, enum_to_str=True)
         if not isinstance(value, dict):  # pragma: no cover - configs are mappings
             raise TypeError(f"resolved {self.group} {name!r} is not a mapping")
 
-        return ResolvedEntry(self.group, name, value)
+        return ResolvedEntry(self.group, name, value, overrides=overrides)
 
     def _prepare_named(self, name: str, overrides: Mapping[str, ConfigValue]) -> DictConfig:
         if not isinstance(name, str):
             raise TypeError(f"{self.group} name must be a string")
+
+        if any(part.startswith("_") for part in name.split(".")):
+            raise ValueError(f"{self.group} configuration {name!r} is not selectable")
+        _check_override_controls(overrides)
 
         return self._prepare(_resolve(self.group, name), label=name, **overrides)
 
@@ -480,9 +554,6 @@ class ConfigGroup(Generic[T]):
         return self._instantiate(config, label=label)
 
     def _instantiate(self, config: DictConfig, *, label: str) -> T:
-        from hydra.errors import InstantiationException
-        from hydra.utils import instantiate
-
         try:
             built = instantiate(config, _convert_="all")
         except InstantiationException as error:
@@ -513,10 +584,15 @@ class ConfigGroup(Generic[T]):
         if replacements:
             for key in self.references:
                 value = replacements.get(key)
-                if isinstance(value, Mapping) and (_USE_KEY in value or "name" in value):
+                if isinstance(value, Mapping) and (
+                    _USE_KEY in value or "name" in value
+                    or key == "evaluator" and _selects_named_evaluators(value)
+                ):
                     # Selecting a backend starts from that backend's settings;
                     # constructor arguments from the old one must not leak in.
                     config.pop(key, None)
+                elif isinstance(value, Mapping) and isinstance(config.get(key), str):
+                    config[key] = {_USE_KEY: config[key]}
             merged = OmegaConf.merge(config, OmegaConf.create(replacements))
             assert isinstance(merged, DictConfig)
             config = merged

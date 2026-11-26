@@ -1,4 +1,4 @@
-# Curated from ALPIuzh/benchmax-dev on 2026-10-10, including completed TPE winners.
+# Selected expert policies; last updated 2026-11-09.
 # One final checkpoint per game, selected by minimum recorded exact exploitability
 # across the published IPPO/MAPPO teachers (approximately 10M training steps).
 # These are best-found, selected-seed scores, not unbiased algorithm estimates.
@@ -7,14 +7,16 @@
 bucket_id: ALPIuzh/benchmax-preview
 policies:
   # IPPO, seed 1 (tuning cohort); exact exploitability 0.014218837022781372.
-  rock_paper_scissors: 521b580e1eb9ec2d081db3b0a6c38da79843e2f6c677d2ce09bd657dd89edc10
+  rock_paper_scissors: 05a160b4146b2a9a74c673083a29238144af2bb7bac245b35ff6abe4fa5fbfcd
   # IPPO, seed 1 (tuning cohort); exact exploitability 0.011122639266249332.
-  kuhn_poker: a9fe0d6e944a2911cfc164570246f4a3313d870b83ecafe22597cb0c065469b5
+  kuhn_poker: a611f75492b7ad6314a33d69ffd30b59645690bfb1c7a8960e9b3983733dbd68
   # MAPPO, seed 2 (tuning cohort); exact exploitability 0.11704707550676713.
-  phantom_tic_tac_toe: ed18fa715d75a24562848c0a715ef389cf3cd748528cadc2a9ab7f2e4799ef21
+  phantom_tic_tac_toe: 06ca85b75b1289f60a94a18f90001a01b0af2a83ef4a7933701af4e404ed6832
   # MAPPO, seed 1 (tuning cohort); exact exploitability 0.16783773997334772.
-  abrupt_phantom_tic_tac_toe: d388b5ccc11da29b9c461fc9097ffcbc4551c5de4d56cf509c2fc77204f2ece0
+  abrupt_phantom_tic_tac_toe: 55bc33dcafcc42fa627bd40419c43acb0970179bf8c60d0934ed91b0d571ace8
   # MAPPO, seed 0 (tuning cohort); exact exploitability 0.00016841076961504609.
-  dark_hex_3x3: ff8d0e85d3cc1d7a10ef650a7ba62f3715e42c45e83492af92e11997d1d912f9
+  dark_hex_3x3: 9450c522a819f06d399dd42af6872fa396126b7bfce0cc098b639776b4fb05eb
   # MAPPO, seed 1 (tuning cohort); exact exploitability 0.17586814388910768.
-  abrupt_dark_hex_3x3: 9dc7a33a6a3db536237f409128942912183c770cf6835139ab397c38358bef66
+  abrupt_dark_hex_3x3: bac002690c10bf3866846517dedb8747a9084dded00b9dfb4d9345e77275ff7f
+  # IPPO, seed 1 (tuning cohort); exact exploitability 0.152619174008928.
+  liars_dice_2d5f: 70d922300689e7fd1f83f0eef4a99e22dc17530a0ed1876bc052f697b461f522

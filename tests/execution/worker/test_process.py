@@ -21,6 +21,7 @@ from benchmax.execution.worker import local as worker_local
 from benchmax.execution.worker.local import EvaluationWorkerCrashed, EvaluationWorkerExecutionError
 from tests.execution.worker._kernels import (
     crash_worker,
+    nested_process_identity,
     prepared_probe,
     process_identity,
     raise_in_worker,
@@ -359,3 +360,35 @@ def _process_exists(pid: int) -> bool:
         return False
 
     return True
+
+
+def test_policy_callback_cannot_reenter_the_same_worker():
+    def recursive(player, observations, actions, mask):
+        process_identity()
+        return mask / mask.sum(axis=-1, keepdims=True)
+
+    with LocalWorkerRuntime() as runtime, use_evaluation_runtime(runtime):
+        with pytest.raises(EvaluationWorkerError, match="cannot be nested"):
+            synthetic_policy_evaluation(PolicyProfileOracle(PolicyProfile(recursive)),
+                                        rows=1, observation_columns=1, actions=2, batch_size=1)
+        assert process_identity() == runtime.worker_pid
+
+
+def test_nested_kernel_uses_the_existing_worker():
+    with LocalWorkerRuntime() as runtime, use_evaluation_runtime(runtime):
+        outer, inner = nested_process_identity()
+        assert outer == inner == runtime.worker_pid
+
+
+def test_protocol_error_discards_worker_before_next_call(monkeypatch):
+    with LocalWorkerRuntime() as runtime, use_evaluation_runtime(runtime):
+        first = process_identity()
+
+        def invalid_message(state):
+            raise worker_local.protocol.ControlProtocolError("malformed message")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime, "_receive", invalid_message)
+            with pytest.raises(worker_local.EvaluationWorkerProtocolError):
+                process_identity()
+        assert process_identity() != first

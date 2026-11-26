@@ -31,6 +31,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except CycloptsError as error:
         print(error, file=sys.stderr)
         raise SystemExit(2) from error
+    except (ValueError, TypeError) as error:
+        print(f"benchmax: {error}", file=sys.stderr)
+        return 2
     except JobError as error:
         print(f"benchmax: {error}", file=sys.stderr)
         return 1

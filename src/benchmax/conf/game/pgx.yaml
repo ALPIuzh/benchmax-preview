@@ -1,0 +1,114 @@
+# PGX does not report observability or zero-sum utilities, so this file records them for PGX 2.6.
+# Configs cannot override these two values but can change the evaluator. Single-player games
+# and Sparrow Mahjong have no default evaluator.
+"2048":
+  is_fully_observable: true
+  is_zero_sum: false
+  _fixed_: [is_fully_observable, is_zero_sum]
+
+animal_shogi:
+  is_fully_observable: true
+  is_zero_sum: true
+  evaluator: jax_approximate_exploitability
+  _fixed_: [is_fully_observable, is_zero_sum]
+
+backgammon:
+  is_fully_observable: true
+  is_zero_sum: true
+  evaluator: jax_approximate_exploitability
+  _fixed_: [is_fully_observable, is_zero_sum]
+
+chess:
+  is_fully_observable: true
+  is_zero_sum: true
+  evaluator: jax_approximate_exploitability
+  _fixed_: [is_fully_observable, is_zero_sum]
+
+connect_four:
+  is_fully_observable: true
+  is_zero_sum: true
+  evaluator: jax_approximate_exploitability
+  _fixed_: [is_fully_observable, is_zero_sum]
+
+gardner_chess:
+  is_fully_observable: true
+  is_zero_sum: true
+  evaluator: jax_approximate_exploitability
+  _fixed_: [is_fully_observable, is_zero_sum]
+
+go_19x19:
+  is_fully_observable: true
+  is_zero_sum: true
+  evaluator: jax_approximate_exploitability
+  _fixed_: [is_fully_observable, is_zero_sum]
+
+go_9x9:
+  is_fully_observable: true
+  is_zero_sum: true
+  evaluator: jax_approximate_exploitability
+  _fixed_: [is_fully_observable, is_zero_sum]
+
+hex:
+  is_fully_observable: true
+  is_zero_sum: true
+  evaluator: jax_approximate_exploitability
+  _fixed_: [is_fully_observable, is_zero_sum]
+
+kuhn_poker:
+  is_fully_observable: false
+  is_zero_sum: true
+  evaluator: jax_approximate_exploitability
+  _fixed_: [is_fully_observable, is_zero_sum]
+
+leduc_holdem:
+  is_fully_observable: false
+  is_zero_sum: true
+  evaluator: jax_approximate_exploitability
+  _fixed_: [is_fully_observable, is_zero_sum]
+
+minatar-asterix:
+  is_fully_observable: false
+  is_zero_sum: false
+  _fixed_: [is_fully_observable, is_zero_sum]
+
+minatar-breakout:
+  is_fully_observable: false
+  is_zero_sum: false
+  _fixed_: [is_fully_observable, is_zero_sum]
+
+minatar-freeway:
+  is_fully_observable: false
+  is_zero_sum: false
+  _fixed_: [is_fully_observable, is_zero_sum]
+
+minatar-seaquest:
+  is_fully_observable: false
+  is_zero_sum: false
+  _fixed_: [is_fully_observable, is_zero_sum]
+
+minatar-space_invaders:
+  is_fully_observable: false
+  is_zero_sum: false
+  _fixed_: [is_fully_observable, is_zero_sum]
+
+othello:
+  is_fully_observable: true
+  is_zero_sum: true
+  evaluator: jax_approximate_exploitability
+  _fixed_: [is_fully_observable, is_zero_sum]
+
+shogi:
+  is_fully_observable: true
+  is_zero_sum: true
+  evaluator: jax_approximate_exploitability
+  _fixed_: [is_fully_observable, is_zero_sum]
+
+sparrow_mahjong:
+  is_fully_observable: false
+  _fixed_: [is_fully_observable]
+
+tic_tac_toe:
+  is_fully_observable: true
+  is_zero_sum: true
+  evaluator: jax_approximate_exploitability
+  _fixed_: [is_fully_observable, is_zero_sum]

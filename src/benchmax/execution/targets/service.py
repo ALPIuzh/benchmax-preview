@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -174,6 +175,43 @@ def _publish_result(result: WorkloadResult, *, canonical: Path, output: Path) ->
             raise JobError(f"output destination was created while the job ran: {output}") from error
 
 
+def _finish_attempt(run: Path, job: Mapping[str, Any], state: str, **fields: Any) -> None:
+    """With state.lock held, commit a terminal outcome without replacing an existing one."""
+    previous = _read_json(run / "state.json")
+    if previous["state"] not in _TERMINAL_STATES:
+        retained = {key: previous[key] for key in ("started_at", "pid", "process_identity") if key in previous}
+        _write_state(run, state, **{**retained, "finished_at": _now(), **fields})
+
+    try:
+        _release_output_reservation(run.parent, job)
+    except OSError as error:
+        # A later submission can reclaim a terminal owner's reservation.
+        logging.getLogger(__name__).warning("Job %s finished; reservation cleanup failed: %s", run.name, error)
+
+
+def _finish_cancelled(run: Path, job: Mapping[str, Any]) -> None:
+    """With state.lock held, record user cancellation and release the output reservation."""
+    _finish_attempt(run, job, "cancelled", error="job cancelled by user")
+
+
+def _publish_attempt_result(run: Path, job: Mapping[str, Any], workload: WorkloadSpec, result: WorkloadResult) -> None:
+    """With state.lock held, validate and write a fresh result before publishing it."""
+    if _read_json(run / "state.json")["state"] in _TERMINAL_STATES or (run / "cancel.json").exists():
+        raise JobFailedError(f"job {run.name} has already finished or was cancelled")
+
+    _validate_result(result, workload=workload)
+    write_document(result, Path(job.get("result", run / "result.json")))
+    _finish_attempt_result(run, job, result)
+
+
+def _finish_attempt_result(run: Path, job: Mapping[str, Any], result: WorkloadResult, **fields: Any) -> None:
+    """Publish an already persisted, validated result for a live, uncancelled attempt under state.lock."""
+    canonical = Path(job.get("result", run / "result.json"))
+    digest = _sha256_file(canonical)
+    _publish_result(result, canonical=canonical, output=Path(job["output"]))
+    _finish_attempt(run, job, "succeeded", result_sha256=digest, **fields)
+
+
 def _write_state(run: Path, state: str, **fields: Any) -> None:
     write_document(
         {
@@ -217,7 +255,7 @@ def _reserve_output(runs: Path, output: Path, job_id: str, *, reconcile: Callabl
                 except JobError:
                     pass
 
-            if not valid_owner or owner_state in _TERMINAL_STATES:
+            if not valid_owner or owner_state in _TERMINAL_STATES or not (runs / owner).exists():
                 reservation.unlink(missing_ok=True)
                 _claim_reservation(reservation, job_id)
                 return
@@ -263,6 +301,8 @@ class SubmittedJob(Protocol):
     """Private target handle wrapped by the public generic Job."""
 
     id: str
+
+    def checkpoints(self, operation: str, **fields: Any) -> dict[str, Any]: ...
 
     @property
     def state(self) -> str: ...

@@ -85,14 +85,43 @@ def test_compact_cfr_operator_trains_corner_dark_hex() -> None:
     )
 
 
-def test_production_evaluator_information_state_sizes() -> None:
+def test_native_cfr_snapshot_is_frozen_and_does_not_change_training() -> None:
     assert_python_succeeds(
         """
-        from benchmax.integrations.exp_a_spiel import _exp_a_spiel
+        from types import SimpleNamespace
 
-        expected = {"PtttEvaluator": 108, "AbruptPtttEvaluator": 108, "DhEvaluator": 162, "AbruptDhEvaluator": 162}
-        for name, size in expected.items():
-            assert getattr(_exp_a_spiel, name).information_state_size == size, name
+        import numpy as np
+
+        from benchmax import load_game
+        from benchmax.integrations.exp_a_spiel import _exp_a_spiel
+        from benchmax.integrations.exp_a_spiel.payoff import _ExpASpielPayoffOperator
+        from benchmax.training.cfr import _CFRAlgorithm
+
+        game = load_game("dark_hex_3x3")
+        traverser = _exp_a_spiel.CornerDhEvaluator()
+        operator = _ExpASpielPayoffOperator(game, traverser)
+        game.evaluator = SimpleNamespace(payoff_operator=lambda _: operator)
+        monitored = _CFRAlgorithm(game, seed=7, iterations=8, plus=True)
+        control = _CFRAlgorithm(game, seed=7, iterations=8, plus=True)
+
+        for _ in range(4):
+            monitored()
+        saved = monitored.policy_snapshot()._exp_a_spiel_strategies(traverser)
+        original = tuple(np.copy(strategy) for strategy in saved)
+
+        for _ in range(4):
+            monitored()
+        for _ in range(8):
+            control()
+
+        for before, after in zip(original, saved, strict=True):
+            np.testing.assert_array_equal(before, after)
+        for with_checkpoint, without_checkpoint in zip(
+            monitored.policy_snapshot()._exp_a_spiel_strategies(traverser),
+            control.policy_snapshot()._exp_a_spiel_strategies(traverser),
+            strict=True,
+        ):
+            np.testing.assert_array_equal(with_checkpoint, without_checkpoint)
         """
     )
 
@@ -102,40 +131,19 @@ def test_native_evaluators_publish_their_exact_openspiel_contracts() -> None:
         """
         from benchmax.integrations.exp_a_spiel import _exp_a_spiel
 
-        assert _exp_a_spiel.PtttEvaluator.compatible_game == {
-            "spiel_name": "phantom_ttt",
-            "parameters": {
-                "gameversion": "classical",
-                "obstype": "reveal-nothing",
-            },
-        }
-        assert _exp_a_spiel.AbruptPtttEvaluator.compatible_game == {
-            "spiel_name": "phantom_ttt",
-            "parameters": {
-                "gameversion": "abrupt",
-                "obstype": "reveal-nothing",
-            },
-        }
-        assert _exp_a_spiel.DhEvaluator.compatible_game == {
-            "spiel_name": "dark_hex",
-            "parameters": {
-                "board_size": 3,
-                "num_rows": 3,
-                "num_cols": 3,
-                "gameversion": "cdh",
-                "obstype": "reveal-nothing",
-            },
-        }
-        assert _exp_a_spiel.AbruptDhEvaluator.compatible_game == {
-            "spiel_name": "dark_hex",
-            "parameters": {
-                "board_size": 3,
-                "num_rows": 3,
-                "num_cols": 3,
-                "gameversion": "adh",
-                "obstype": "reveal-nothing",
-            },
-        }
+        dark_hex_size = {"board_size": 3, "num_rows": 3, "num_cols": 3}
+        for evaluator, game, version, size in (
+            (_exp_a_spiel.PtttEvaluator, "phantom_ttt", "classical", 108),
+            (_exp_a_spiel.AbruptPtttEvaluator, "phantom_ttt", "abrupt", 108),
+            (_exp_a_spiel.DhEvaluator, "dark_hex", "cdh", 162),
+            (_exp_a_spiel.AbruptDhEvaluator, "dark_hex", "adh", 162),
+        ):
+            parameters = {"gameversion": version, "obstype": "reveal-nothing"}
+            if game == "dark_hex":
+                parameters.update(dark_hex_size)
+            assert evaluator.information_state_size == size, evaluator.__name__
+            assert evaluator.compatible_game == {"spiel_name": game, "parameters": parameters}, evaluator.__name__
+
         assert _exp_a_spiel.CornerDhEvaluator.compatible_game == {
             "spiel_name": None,
             "parameters": {},
@@ -162,7 +170,8 @@ def test_indexed_policy_artifact_round_trip_on_small_native_layout() -> None:
         import pytest
 
         from benchmax import Reference, load_game
-        from benchmax.execution.artifacts.policies import ArtifactError, validate_policy_artifact
+        from benchmax.execution.artifacts.policies import ArtifactError, load_policy, validate_policy_artifact
+        from benchmax.execution.specs import EntrySpec
         from benchmax.integrations.exp_a_spiel import _exp_a_spiel
         from benchmax.integrations.exp_a_spiel.evaluation import ExpASpielEvaluator
         from benchmax.integrations.exp_a_spiel.payoff import _ExpASpielPayoffOperator, _ExpASpielPolicy
@@ -188,7 +197,11 @@ def test_indexed_policy_artifact_round_trip_on_small_native_layout() -> None:
                 with patch.object(np, "load", side_effect=AssertionError("inspection loads no arrays")):
                     validate_policy_artifact(saved._artifact_metadata())
                     copied = saved.save(root / "copy")
-                restored = copied.result()
+                # A redundant caller override changes provenance, not policy compatibility.
+                expected_game = EntrySpec.create(
+                    "game", "dark_hex_3x3", {"description": game.description, "evaluator": None}
+                )
+                restored = load_policy(str(copied.path), expected_game=expected_game)
                 assert isinstance(restored, _ExpASpielPolicy)
                 assert restored._artifact_annotations == profile._artifact_annotations
                 for player in game.players:

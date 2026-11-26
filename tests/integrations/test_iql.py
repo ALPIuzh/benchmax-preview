@@ -81,10 +81,10 @@ def test_iql_training_returns_legal_deterministic_policies_with_random_warmup(na
     )
     env = game.new_env()
     state = env.reset(seed=3)
-    for player in state.players_to_act:
+    for player in (p for p in game.players if state.players_to_act[p][0]):
         actions = game.action_spaces[player]
-        mask = np.array([[action in state.legal_actions[player] for action in actions]])
-        inputs = np.array([state.observations[player]])
+        mask = state.legal_action_masks[player]
+        inputs = state.observations[player]
         random_state = torch.get_rng_state().clone()
         probabilities = profile(player, inputs, actions, mask)
         np.testing.assert_array_equal(probabilities.sum(-1), 1)
@@ -97,12 +97,12 @@ def test_iql_training_returns_legal_deterministic_policies_with_random_warmup(na
             for _ in range(game.max_episode_steps):
                 if state.terminated:
                     break
-                joint = {}
-                for player in state.players_to_act:
+                joint = {p: np.zeros(1, dtype=int) for p in game.players}
+                for player in (p for p in game.players if state.players_to_act[p][0]):
                     actions = game.action_spaces[player]
-                    mask = np.array([[action in state.legal_actions[player] for action in actions]])
-                    probabilities = profile(player, np.array([state.observations[player]]), actions, mask)
-                    joint[player] = actions[int(probabilities[0].argmax())]
+                    mask = state.legal_action_masks[player]
+                    probabilities = profile(player, state.observations[player], actions, mask)
+                    joint[player][0] = actions[int(probabilities[0].argmax())]
                 state = env.step(joint)
                 assert np.isfinite(list(state.rewards.values())).all()
             assert state.terminated
@@ -126,28 +126,38 @@ class _DelayedGame(Game):
             max_episode_steps=4,
         )
 
-    def new_env(self):
-        return _DelayedInstance(self)
+    def new_env(self, batch_size=1):
+        return _DelayedInstance(self, batch_size)
 
 
 class _DelayedInstance(GameInstance):
-    def reset(self, seed=None):
-        self.turn, self.choice = 0, 0
+    def __init__(self, game, batch_size):
+        super().__init__(game, batch_size)
+        self.turn = np.zeros(batch_size, dtype=int)
+        self.choice = np.zeros(batch_size, dtype=int)
+
+    def reset(self, seed=None, *, mask=None):
+        rows = self._row_mask(mask)
+        self.turn[rows], self.choice[rows] = 0, 0
         return self._state()
 
-    def step(self, actions):
-        if self.turn == 0:
-            self.choice = actions[0]
-        self.turn += 1
+    def step(self, actions, *, mask=None):
+        rows = self._row_mask(mask)
+        first = rows & (self.turn == 0)
+        self.choice[first] = actions[0][first]
+        self.turn[rows] += 1
         return self._state()
 
     def _state(self):
         done = self.turn == 4
-        player = 0 if self.turn == 0 else 1
-        reward = float(2 * self.choice - 1) if done else 0.
+        active = {0: self.turn == 0, 1: (self.turn > 0) & ~done}
+        reward = np.where(done, 2 * self.choice - 1, 0).astype(float)
         return TimeStep(
-            {} if done else {player: (float(self.turn),)}, {0: reward, 1: -reward},
-            () if done else (player,), {} if done else {player: self.game.action_spaces[player]}, done, False, {},
+            {p: np.where(active[p], self.turn, 0)[:, None].astype(float) for p in self.game.players},
+            {0: reward, 1: -reward}, active,
+            {p: np.broadcast_to(active[p][:, None], (self.batch_size, len(self.game.action_spaces[p])))
+             for p in self.game.players}, done, np.zeros(self.batch_size, dtype=bool),
+            {},
         )
 
 

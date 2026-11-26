@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import shutil
 import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -11,8 +12,12 @@ from typing import Any
 
 import numpy as np
 
-from benchmax.execution.artifacts.policies import ArtifactError
+from benchmax.execution.artifacts.policies import (  # isort: skip
+    POLICY_ANNOTATION_KEYS, POLICY_ARTIFACT_SCHEMA_VERSION, ArtifactError, validate_policy_artifact)
+from benchmax.execution.specs import TrainingSpec, _ArtifactMetadata
+from benchmax.utils.files import _atomic_writer
 from benchmax.utils.hashing import _sha256_file
+from benchmax.utils.json import write_document
 
 _MAX_NPY_HEADER_BYTES = 128 * 1024
 _ZIP_FIXED_OVERHEAD_BYTES = 64 * 1024
@@ -192,14 +197,6 @@ def _read_tensor_array(archive: zipfile.ZipFile, entry: _TensorEntry) -> np.ndar
 
 def _write_array_policy(arrays, source, destination, interface, format_name, *, annotations=None, **metadata):
     """Publish data arrays and a manifest, removing incomplete owned output."""
-    import shutil
-
-    from benchmax.execution.artifacts.policies import (  # isort: skip
-        POLICY_ANNOTATION_KEYS, POLICY_ARTIFACT_SCHEMA_VERSION, validate_policy_artifact)
-    from benchmax.execution.specs import TrainingSpec, _ArtifactMetadata
-    from benchmax.utils.files import _atomic_writer
-    from benchmax.utils.json import write_document
-
     directory = Path(destination).expanduser().resolve()
     directory.mkdir(parents=True, exist_ok=False)
     try:

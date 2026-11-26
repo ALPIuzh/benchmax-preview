@@ -18,8 +18,8 @@ from .policy import (
     ScalarPolicyProfile,
 )
 from .providers import Provider, list_providers
-from .registry import list_available_algorithms, list_available_games, load_game
-from .training.algorithm import Algorithm, load_algorithm
+from .registry import list_available_algorithms, list_available_games, load_evaluator, load_game
+from .training.algorithm import Algorithm, RegisteredAlgorithm, load_algorithm
 
 __all__ = [
     "Algorithm",
@@ -32,12 +32,14 @@ __all__ = [
     "PolicyProfile",
     "Provider",
     "Reference",
+    "RegisteredAlgorithm",
     "ScalarPolicyProfile",
     "TimeStep",
     "list_available_algorithms",
     "list_available_games",
     "list_providers",
     "load_algorithm",
+    "load_evaluator",
     "load_expert",
     "load_game",
 ]

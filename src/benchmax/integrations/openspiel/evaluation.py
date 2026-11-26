@@ -8,14 +8,14 @@ from typing import Any
 with contextlib.redirect_stdout(io.StringIO()):
     import pyspiel
     from open_spiel.python import policy as open_spiel_policy
-    from open_spiel.python.algorithms import expected_game_score, exploitability
+    from open_spiel.python.algorithms import best_response, expected_game_score
 
 from benchmax.core import Game
 from benchmax.evaluation import (
     IncompatibleEvaluatorError,
     require_undiscounted,
 )
-from benchmax.evaluation.metrics import zero_sum_deviation_metrics
+from benchmax.evaluation.metrics import deviation_metrics, zero_sum_deviation_metrics
 from benchmax.integrations.openspiel.game import OpenSpielGame
 from benchmax.policy import (
     PolicyProfile,
@@ -26,12 +26,13 @@ from benchmax.types import Observation, Player
 
 
 class OpenSpielNashConvEvaluator:
-    """Exact exploitability via OpenSpiel's ``nash_conv``.
+    """Exact unilateral-deviation gains using OpenSpiel best responses.
 
-    Applies to any two-player zero-sum OpenSpiel game with perfect recall whose
-    tree is small enough to traverse exhaustively. The policy profile is
-    materialized once per player over every reachable information state, so it
-    is queried in batches rather than one state at a time.
+    Applies to sequential OpenSpiel games with perfect recall, deterministic or
+    enumerable chance outcomes, and a tree small enough to traverse
+    exhaustively. The policy profile is materialized once per player over every
+    reachable information state, so it is queried in batches rather than one
+    state at a time.
     """
 
     def _validate_game(self, game: Game) -> None:
@@ -43,19 +44,10 @@ class OpenSpielNashConvEvaluator:
             )
 
         require_undiscounted(game, "nash_conv")
+        if game._has_sampled_chance:
+            raise IncompatibleEvaluatorError(f"nash_conv cannot enumerate sampled chance outcomes in {game.name!r}")
+
         game_type = game.spiel_game.get_type()
-
-        if game.spiel_game.num_players() != 2:
-            raise IncompatibleEvaluatorError(
-                f"nash_conv currently serves two-player games; {game.name!r} "
-                f"has {game.spiel_game.num_players()} players"
-            )
-
-        if game_type.utility != pyspiel.GameType.Utility.ZERO_SUM:
-            raise IncompatibleEvaluatorError(
-                f"nash_conv reports zero-sum exploitability, but {game.name!r} "
-                f"declares {game_type.utility.name.lower()} utility"
-            )
 
         if game.is_simultaneous:
             raise IncompatibleEvaluatorError(
@@ -78,7 +70,8 @@ class OpenSpielNashConvEvaluator:
 
         Returns:
             Each player's unilateral best-response improvement in the
-            canonical two-player zero-sum result contract.
+            NashConv and Nash gap. Two-player zero-sum games additionally
+            report exploitability as half of NashConv.
 
         Raises:
             IncompatibleEvaluatorError: If the game is unsuitable.
@@ -89,12 +82,20 @@ class OpenSpielNashConvEvaluator:
         self._validate_game(game)
         tabular_policy = policy_profile.tabulate(_collect_reachable_queries(game), game.action_spaces)
         adapter = _BenchmaxToOpenSpielPolicyAdapter(game.spiel_game, tabular_policy, game._encode_observation)
-        result = exploitability.nash_conv(game.spiel_game, adapter, return_only_nash_conv=False, use_cpp_br=False)
-        improvements = {player: float(result.player_improvements[player]) for player in game.players}
-        expected_returns = expected_game_score.policy_value(
-            game.spiel_game.new_initial_state(), [adapter for _ in game.players]
+        root = game.spiel_game.new_initial_state()
+        # Every deviation uses the same reference profile, so one traversal gives each player its baseline entry.
+        expected_returns = expected_game_score.policy_value(root, [adapter] * len(game.players))
+        improvements = {
+            player: float(best_response.BestResponsePolicy(game.spiel_game, player, adapter).value(root)
+                          - expected_returns[player])
+            for player in game.players
+        }
+        metrics = (
+            zero_sum_deviation_metrics
+            if len(game.players) == 2 and game.spiel_game.get_type().utility == pyspiel.GameType.Utility.ZERO_SUM
+            else deviation_metrics
         )
-        return zero_sum_deviation_metrics(
+        return metrics(
             improvements, expected_returns={player: float(expected_returns[player]) for player in game.players}
         )
 

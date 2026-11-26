@@ -6,22 +6,30 @@ Compare two policy profiles in Rock–Paper–Scissors. Both examples run on a C
 
 A **policy profile** supplies a strategy for every player. Here, both players choose uniformly among their legal actions:
 
+::::{container} cell
+
+:::{container} cell_input
 ```python
 from benchmax import load_game
 
-
 def uniform(player, observations, action_space, legal_action_mask):
     return legal_action_mask / legal_action_mask.sum(axis=1, keepdims=True)
-
 
 game = load_game("rock_paper_scissors")
 metrics = game.evaluate(uniform)
 print(f"Uniform: {metrics['exploitability']:.1f}")
 ```
+:::
 
-```text
+:::{container} cell_output
+```{code-block} text
+:class: output text_plain
+
 Uniform: 0.0
 ```
+:::
+
+::::
 
 Each player chooses rock, paper, and scissors with probability $1/3$. Against this mixture, changing strategy cannot improve the expected payoff. The profile is a Nash equilibrium, and its exploitability is zero.
 
@@ -29,22 +37,31 @@ Each player chooses rock, paper, and scissors with probability $1/3$. Against th
 
 Now let both players always choose rock. Continue in the same Python session:
 
+::::{container} cell
+
+:::{container} cell_input
 ```python
 def always_rock(player, observations, action_space, legal_action_mask):
     probabilities = legal_action_mask.astype(float) * 0.0
     probabilities[:, action_space.index(0)] = 1.0  # Rock is action 0 in this game.
     return probabilities
 
-
 metrics = game.evaluate(always_rock)
 print(f"Always rock: {metrics['exploitability']:.1f}")
 print(f"NashConv: {metrics['nash_conv']:.1f}")
 ```
+:::
 
-```text
+:::{container} cell_output
+```{code-block} text
+:class: output text_plain
+
 Always rock: 1.0
 NashConv: 2.0
 ```
+:::
+
+::::
 
 Rock against rock gives both players a payoff of zero. Either player could switch to paper and earn one instead. Each unilateral improvement is therefore **1**, their sum (NashConv) is **2**, and exploitability is **1**.
 
@@ -72,6 +89,6 @@ Evaluation queries strategies at arbitrary information states, including states 
 ## Continue from here
 
 - [Understand the metrics](../reference/evaluation.md), including their assumptions.
-- [Train CFR baselines](../notebooks/cfr-convergence.ipynb) and evaluate the resulting profiles.
-- [Rock–Paper–Scissors](../notebooks/rock_paper_scissors.ipynb) for self-play, exploitability, and regret matching.
+- [Train and evaluate a policy](../notebooks/rock_paper_scissors.ipynb) with BenchMAX's own training loop.
+- [Monitor training](../notebooks/training_monitoring.ipynb) to follow exploitability while a policy trains.
 - [Read the API reference](../reference/core.md) for the complete interfaces.

@@ -7,6 +7,7 @@ from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
+from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     from benchmax.execution.targets.service import JobService
@@ -38,6 +39,7 @@ class Target(ABC):
 
     @staticmethod
     def load(name: str) -> Target:
+        """Return the target registered or saved under ``name``, such as ``"local"`` or a saved cluster."""
         from benchmax.execution.targets.registry import load_target
 
         return load_target(name)
@@ -86,8 +88,6 @@ class AdapterTarget(Target):
     uri: str
 
     def __post_init__(self) -> None:
-        from urllib.parse import urlsplit
-
         if not isinstance(self.uri, str) or not urlsplit(self.uri).scheme:
             raise ValueError("adapter target requires a URI with a scheme")
 

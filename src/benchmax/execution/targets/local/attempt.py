@@ -6,22 +6,21 @@ import fcntl
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
 
 from benchmax.execution.artifacts.results import WorkloadResult, result_from_document
-from benchmax.utils.hashing import _sha256_file
 
 from benchmax.execution.targets.service import (  # isort: skip
-    _JOB_ID, JobError, JobFailedError, _now, _publish_result, _read_json, _release_output_reservation, _state_lock,
-    _validate_result, _write_state
+    _JOB_ID, JobError, JobFailedError, _now, _publish_attempt_result, _finish_attempt, _finish_cancelled,
+    _read_json, _state_lock, _write_state
 )
 from benchmax.execution.specs import WorkloadSpec, _ArtifactMetadata, _ReferenceSpec, load_workload
 
 from benchmax.execution.targets.local.service import (  # isort: skip
-    LocalJobService, _default_runs, _finish_cancelled, _process_identity
+    LocalJobService, _default_runs, _process_identity
 )
-from benchmax.utils.json import write_document
 
 
 class AttemptExecutor(Protocol):
@@ -72,7 +71,7 @@ def run_local_attempt(
                 raise JobFailedError(f"job {job_id} cannot start from durable state {state!r}")
 
             if (run / "cancel.json").exists():
-                _finish_cancelled(run, run_store, job)
+                _finish_cancelled(run, job)
                 raise JobFailedError(f"job {job_id} was cancelled before starting")
 
             _write_state(run, "running", started_at=_now(), pid=os.getpid(),
@@ -87,12 +86,10 @@ def run_local_attempt(
             if not isinstance(result_value, str):
                 raise JobFailedError(f"job {job_id} has no valid result location")
 
-            result_path = Path(result_value)
-
             if executor is None:
                 from benchmax.execution.jobs.workload import execute_workload
 
-                executor = execute_workload
+                executor = partial(execute_workload, run=run)
 
             product = job.get("output")
             if not isinstance(product, str):
@@ -110,22 +107,13 @@ def run_local_attempt(
                                                  resolve_dependency=resolve_dependency, executor=executor)
 
             with _state_lock(run):
-                if (run / "cancel.json").exists():
-                    raise JobFailedError(f"job {job_id} was cancelled")
-
-                _validate_result(result, workload=workload)
-                write_document(result, result_path)
-                result_digest = _sha256_file(result_path)
-                _publish_result(result, canonical=result_path, output=Path(product))
-                _write_state(run, "succeeded", finished_at=_now(), result_sha256=result_digest)
-                _release_output_reservation(run_store, job)
+                _publish_attempt_result(run, job, workload, result)
         except BaseException as error:
             with _state_lock(run):
                 if (run / "cancel.json").exists():
-                    _finish_cancelled(run, run_store, job)
+                    _finish_cancelled(run, job)
                 else:
-                    _write_state(run, "failed", finished_at=_now(), error=f"{type(error).__name__}: {error}")
-                    _release_output_reservation(run_store, job)
+                    _finish_attempt(run, job, "failed", error=f"{type(error).__name__}: {error}")
 
             raise
 

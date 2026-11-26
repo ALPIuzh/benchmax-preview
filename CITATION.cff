@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+message: If you use BenchMAX in your research, please cite it as below.
+type: software
+title: "BenchMAX: Exploitability Benchmark for Multi-Agent Reinforcement Learning"
+authors:
+  - name: ALPI Lab, University of Zurich
+repository-code: https://github.com/ALPIuzh/benchmax-preview
+version: 0.1.0
+keywords:
+  - multi-agent reinforcement learning
+  - exploitability
+  - benchmark

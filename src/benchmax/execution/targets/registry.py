@@ -24,7 +24,8 @@ def _profile_path() -> Path:
     if configured:
         return Path(configured).expanduser()
 
-    root = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    # The XDG spec treats an empty XDG_CONFIG_HOME as unset.
+    root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     return root / "benchmax" / "targets.json"
 
 

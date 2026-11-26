@@ -15,50 +15,32 @@ import pytest
 from benchmax import Reference
 from benchmax.execution import Job, SlurmTarget
 from benchmax.execution.artifacts.results import WorkloadResult
+from benchmax.execution.jobs import job as job_module
 from benchmax.execution.specs import EvaluationSpec, SpecError, TrainingSpec, _ArtifactMetadata
 from benchmax.execution.targets.service import JobError, JobFailedError, JobTimeoutError
 from benchmax.execution.targets.slurm import bridge
 from benchmax.execution.targets.slurm.service import SlurmJobService
 from benchmax.execution.targets.slurm.transfer import unpack_policy
+from benchmax.utils.json import write_document
+from tests.execution.jobs._helpers import evaluation
 
 
-@pytest.fixture
-def scheduler(tmp_path, monkeypatch):
-    target = SlurmTarget(python=sys.executable, workspace=str(tmp_path), runs=str(tmp_path / "scratch"),
-                         artifacts=str(tmp_path / "retained"), account="team", poll_seconds=0.001)
-    commands = []
-    state = {"value": "PENDING", "id": "123"}
+def test_job_config_fetches_the_recorded_cluster_configuration(scheduler):
+    from benchmax import load_game
+    from benchmax.execution.specs import EntrySpec
+    from benchmax.training import train
 
-    def run(command, **kwargs):
-        commands.append((command, kwargs))
-
-        if command[0] == "sbatch":
-            return SimpleNamespace(stdout=state["id"] + ";cluster\n", stderr="", returncode=0)
-
-        if command[0] == "sacct":
-            return SimpleNamespace(stdout=f"{state['id']}|{state['value']}|0:0\n", stderr="", returncode=0)
-
-        if command[0] == "scancel":
-            state["value"] = "CANCELLED"
-            return SimpleNamespace(stdout="", stderr="", returncode=0)
-
-        pytest.fail(f"unexpected command: {command}")
-
-    monkeypatch.setattr(bridge.subprocess, "run", run)
-    monkeypatch.setattr("platform.platform", lambda: "test-login")
-
-    class DirectBridgeService(SlurmJobService):
-        def _request(self, operation, **fields):
-            return bridge.dispatch({"schema_version": 1, "operation": operation, "target": self.target.to_document(),
-                                    "source_digest": bridge.package_fingerprint(), **fields})
-
-    service = DirectBridgeService(target)
-    monkeypatch.setattr(SlurmTarget, "service", lambda self: DirectBridgeService(self))
-    return SimpleNamespace(target=target, service=service, commands=commands, state=state)
-
-
-def evaluation():
-    return EvaluationSpec.create(game="rock_paper_scissors", policy=_ArtifactMetadata("/policy/manifest.json", "0" * 64))
+    job = train(load_game("rock_paper_scissors"), "ippo", backend="auto", seed=7, submit=True)
+    request = job.to_document()
+    job.run(target=scheduler.target)
+    assert job.config == request
+    submitted = TrainingSpec.from_document(request)
+    resolved = replace(submitted, algorithm=EntrySpec("ippo", {"backend": "auto"},
+                       EntrySpec.create("algorithm", "ippo", {"backend": "torch"}).resolved))
+    write_document(resolved, Path(scheduler.target.runs) / job.id / "resolved-spec.json")
+    reopened = Job.open(job.id, target=scheduler.target)
+    assert reopened.config == resolved.to_document()
+    assert reopened.to_document() == request
 
 
 def finish(scheduler, handle, monkeypatch):
@@ -66,7 +48,7 @@ def finish(scheduler, handle, monkeypatch):
 
     monkeypatch.setenv("SLURM_JOB_ID", "123")
     monkeypatch.setattr(workload_module, "execute_workload",
-                        lambda spec, output: WorkloadResult.evaluation(spec.digest, {"exploitability": 0.0}))
+                        lambda spec, output, **kwargs: WorkloadResult.evaluation(spec.digest, {"exploitability": 0.0}))
     bridge.run_attempt(Path(scheduler.target.runs) / handle.id)
     scheduler.state["value"] = "COMPLETED"
 
@@ -258,7 +240,7 @@ def test_attempt_failure_and_tampered_results_are_reported(scheduler, monkeypatc
 
     handle = scheduler.service.submit(evaluation())
     monkeypatch.setenv("SLURM_JOB_ID", "123")
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise ValueError("bad policy")
 
     monkeypatch.setattr(workload_module, "execute_workload", fail)
@@ -407,7 +389,7 @@ def test_training_artifact_stays_remote_until_explicit_download(scheduler, monke
     sidecar = source / "tensors.npz"
     reference = _ArtifactMetadata.from_path(manifest)
     monkeypatch.setattr(workload_module, "execute_workload",
-                        lambda workload, output: WorkloadResult.training(workload.digest, workload.seed, reference))
+                        lambda spec, output, **kwargs: WorkloadResult.training(spec.digest, spec.seed, reference))
     monkeypatch.setenv("SLURM_JOB_ID", "123")
     monkeypatch.setenv("PYTHONHASHSEED", str(derive_seed(spec.seed, "python-hash", scheme=spec.seed_scheme)))
     job = Job._from_workload(spec).run(scheduler.target)
@@ -439,7 +421,7 @@ def finish_training(scheduler, training, monkeypatch):
     monkeypatch.setenv("PYTHONHASHSEED", str(derive_seed(spec.seed, "python-hash", scheme=spec.seed_scheme)))
     artifact = _ArtifactMetadata("/saved/manifest.json", "a" * 64)
     monkeypatch.setattr(workload_module, "execute_workload",
-                        lambda spec, output: WorkloadResult.training(spec.digest, spec.seed, artifact))
+                        lambda spec, output, **kwargs: WorkloadResult.training(spec.digest, spec.seed, artifact))
     bridge.run_attempt(Path(scheduler.target.runs) / training.id)
     return artifact
 
@@ -462,7 +444,7 @@ def test_future_policy_creates_exact_slurm_dependency_and_resolves_in_worker(sch
     record_property("dependent_sbatch_argv", json.dumps(command))
     artifact = finish_training(scheduler, training, monkeypatch)
 
-    def execute(spec, output):
+    def execute(spec, output, **kwargs):
         assert spec.policy == artifact
         return WorkloadResult.evaluation(spec.digest, {"exploitability": 0.25})
 
@@ -760,3 +742,86 @@ def test_policy_staging_uses_json_bridge_without_importing_torch(tmp_path, monke
     assert Path(staged.policy.uri).read_bytes() == path.read_bytes()
     assert Path(target.runs) in Path(staged.policy.uri).parents
     assert service._workload(spec) == staged
+
+
+def test_checkpoint_reference_uses_target_retention_and_download(scheduler, tmp_path, monkeypatch):
+    from benchmax import PolicyProfile, load_game
+    from benchmax.execution.jobs.checkpoints import CheckpointExpiredError, checkpoint_reference
+    from benchmax.training import train
+
+    game = load_game("kuhn_poker")
+    job = train(game, "cfr", iterations=2, seed=7, checkpoint_every=1,
+                keep_checkpoints=2, submit=True, output=tmp_path / "policy.json").run(scheduler.target)
+    monkeypatch.setenv("SLURM_JOB_ID", "123")
+    monkeypatch.setenv("PYTHONHASHSEED", str(job._prepare().python_hash_seed))
+    monkeypatch.setattr("benchmax.training.execution.capture_producer", dict)
+    bridge.run_attempt(Path(scheduler.target.runs) / job.id)
+    scheduler.state["value"] = "COMPLETED"
+    assert len(job.training_records()) == 2
+    reference = checkpoint_reference(1, job=job)
+    restored = Reference.from_document(reference.to_document())
+    with restored.pin():
+        restored.release()
+        assert "exploitability" in game.evaluate(restored)
+        profile = restored.result()
+        assert isinstance(profile, PolicyProfile)
+        assert "exploitability" in game.evaluate(profile.save(tmp_path / "loaded-checkpoint-copy"))
+        saved = restored.save(tmp_path / "checkpoint-copy")
+        assert "exploitability" in game.evaluate(saved)
+    with pytest.raises(CheckpointExpiredError):
+        restored.result()
+
+    records = job.training_records()
+    job.output.unlink()
+    retry = Job._from_workload(job._prepare(), output=job.output).run(scheduler.target)
+    assert retry.training_records() == []
+    bridge.run_attempt(Path(scheduler.target.runs) / retry.id)
+    assert [(record["id"], record["available"]) for record in retry.training_records()] == [(1, True), (2, True)]
+    assert job.training_records() == records
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_short_result_wait_refreshes_a_fresh_pending_snapshot(scheduler, monkeypatch, asynchronous):
+    service = type(scheduler.service)(replace(scheduler.target, poll_seconds=300))
+    handle = service.submit(evaluation())
+    finish(scheduler, handle, monkeypatch)
+    result = asyncio.run(handle.result_async(timeout=.1)) if asynchronous else handle.result(timeout=.1)
+    assert result["metrics"]["exploitability"] == 0
+
+
+def test_unknown_submission_can_be_cancelled_and_its_output_reused(scheduler, monkeypatch):
+    handle = scheduler.service.submit(evaluation(), output="unknown.json")
+    run = Path(scheduler.target.runs) / handle.id
+    (run / "scheduler.json").unlink()
+    write_document({"schema_version": 1, "state": "submission_unknown"}, run / "state.json")
+    handle.cancel()
+    assert handle.state == "cancelled"
+    assert ["scancel", "--name", f"benchmax-{handle.id}"] in [command for command, _ in scheduler.commands]
+    assert scheduler.service.submit(evaluation(), output="unknown.json").id != handle.id
+    monkeypatch.setenv("SLURM_JOB_ID", "999")
+    with pytest.raises(JobError, match="already started or terminated"):
+        bridge.run_attempt(run)
+
+
+def test_existing_output_does_not_create_partial_slurm_job(scheduler):
+    output = Path(scheduler.target.artifacts) / "existing.json"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text("existing output")
+    runs = Path(scheduler.target.runs)
+    before = set(runs.glob("*"))
+    with pytest.raises(JobError, match="output already exists"):
+        scheduler.service.submit(evaluation(), output=output)
+    assert set(runs.glob("*")) == before
+
+
+def test_training_watcher_uses_target_poll_interval(scheduler, monkeypatch):
+    job = Job._from_workload(TrainingSpec.create(game="kuhn_poker", algorithm="cfr", seed=7)).run(scheduler.target)
+    delays = []
+
+    def cancel_on_poll(seconds):
+        delays.append(seconds)
+        job.cancel()
+
+    monkeypatch.setattr(job_module.time, "sleep", cancel_on_poll)
+    assert job.watch_training(lambda *_: None) == 0
+    assert delays == [scheduler.target.poll_seconds]

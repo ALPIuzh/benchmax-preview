@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Mapping
@@ -19,10 +20,13 @@ from benchmax.execution.artifacts.results import result_from_document
 from benchmax.utils.hashing import _sha256_file
 
 from benchmax.execution.targets.service import (  # isort: skip
-    _JOB_ID, _TERMINAL_STATES, JobError, JobFailedError, _JobDeadline, _now, _publish_result, _read_json,
-    _release_output_reservation, _reserve_output, _state_lock, _validate_result, _write_state
+    _JOB_ID, _TERMINAL_STATES, JobError, JobFailedError, _JobDeadline, _now,
+    _finish_attempt_result, _finish_attempt, _finish_cancelled, _read_json, _release_output_reservation, _reserve_output,
+    _state_lock, _validate_result, _write_state
 )
+from benchmax.execution.jobs.progress_store import read_progress
 from benchmax.execution.specs import WorkloadSpec, _ReferenceSpec, load_workload
+from benchmax.execution.targets.base import LocalTarget
 from benchmax.utils.json import write_document
 
 if TYPE_CHECKING:
@@ -37,12 +41,6 @@ class Launcher(Protocol):
     """Start one already-persisted attempt without shell interpretation."""
 
     def __call__(self, command: list[str], environment: dict[str, str], log: Path) -> int | None: ...
-
-
-def _finish_cancelled(run: Path, runs: Path, job: Mapping[str, Any]) -> None:
-    """Called with the attempt and state locks held, once computation has stopped."""
-    _write_state(run, "cancelled", finished_at=_now(), error="job cancelled by user")
-    _release_output_reservation(runs, job)
 
 
 def _process_identity(pid: int) -> str | None:
@@ -64,7 +62,8 @@ def _process_identity(pid: int) -> str | None:
 
     try:
         completed = subprocess.run(
-            ["ps", "-o", "lstart=", "-p", str(pid)], check=False, capture_output=True, text=True, timeout=1
+            ["ps", "-o", "lstart=", "-p", str(pid)], check=False, capture_output=True, text=True, timeout=1,
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"}
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -74,6 +73,19 @@ def _process_identity(pid: int) -> str | None:
 
 
 def _process_alive(pid: int, identity: str | None = None) -> bool:
+    try:
+        status = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        if status == "Z":
+            return False
+    except (OSError, IndexError):
+        try:
+            status = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,
+                                    check=False, timeout=1).stdout.strip()
+            if status.startswith("Z"):
+                return False
+        except (OSError, subprocess.SubprocessError):
+            pass
+
     if identity is not None:
         current_identity = _process_identity(pid)
         if current_identity is not None and current_identity != identity:
@@ -175,6 +187,7 @@ def _launch_process(command: list[str], environment: dict[str, str], log: Path) 
             start_new_session=True
         )
 
+    threading.Thread(target=process.wait, name=f"benchmax-reap-{process.pid}", daemon=True).start()
     return process.pid
 
 
@@ -194,10 +207,12 @@ class JobHandle:
     def run_directory(self) -> Path:
         return self._runs / self.id
 
-    def progress(self) -> dict[str, Any]:
-        from benchmax.execution.jobs.progress_store import read_progress
-        from benchmax.execution.targets.base import LocalTarget
+    def checkpoints(self, operation, **fields):
+        from benchmax.execution.jobs.checkpoints import checkpoint_request, job_checkpoint_directory
 
+        return checkpoint_request(job_checkpoint_directory(self.run_directory), operation, **fields)
+
+    def progress(self) -> dict[str, Any]:
         return read_progress(self.id, runs=self._runs, target=LocalTarget(runs=str(self._runs))).to_document()
 
     def cancel(self) -> None:
@@ -225,6 +240,10 @@ class JobHandle:
         """Return the validated portable workload owned by this handle."""
 
         return load_workload(self.run_directory / "spec.json")
+
+    def resolved_workload(self) -> dict[str, Any] | None:
+        path = self.run_directory / "resolved-spec.json"
+        return load_workload(path).to_document() if path.exists() else None
 
     @property
     def output(self) -> Path:
@@ -305,7 +324,7 @@ class JobHandle:
             job = _read_json(self.run_directory / "job.json")
 
             if (self.run_directory / "cancel.json").exists():
-                _finish_cancelled(self.run_directory, self._runs, job)
+                _finish_cancelled(self.run_directory, job)
                 return
 
             workload = load_workload(self.run_directory / "spec.json")
@@ -317,19 +336,10 @@ class JobHandle:
                     raise JobError("job record has no matching workload digest")
 
                 _validate_result(result, workload=workload)
-                result_digest = _sha256_file(result_path)
-                _publish_result(result, canonical=result_path, output=self.output)
+                _finish_attempt_result(self.run_directory, job, result, reconciled=True)
             except (JobError, OSError, ValueError) as error:
-                _write_state(
-                    self.run_directory, "failed", finished_at=_now(),
-                    error=f"attempt process exited without a valid result: {error}"
-                )
-            else:
-                _write_state(
-                    self.run_directory, "succeeded", finished_at=_now(), result_sha256=result_digest, reconciled=True
-                )
-
-            _release_output_reservation(self._runs, job)
+                _finish_attempt(self.run_directory, job, "failed",
+                                error=f"attempt process exited without a valid result: {error}")
 
     def _result_if_ready(self) -> dict[str, Any] | None:
         for reconcile in (True, False):
@@ -398,7 +408,6 @@ class LocalJobService:
     def _dependency(self, reference: _ReferenceSpec) -> JobHandle:
         """Check a local producer without waiting for its result."""
         from benchmax.execution.jobs.outputs import validate_producer
-        from benchmax.execution.targets.base import LocalTarget
         from benchmax.execution.targets.registry import dependency_target
 
         dependency_target(reference.target, LocalTarget(runs=str(self._runs)))
@@ -427,6 +436,7 @@ class LocalJobService:
             "id": job_id,
             "workload_digest": workload.digest,
             "output": str(product),
+            "checkpoint_layout": "job",
             "output_reserved": requested_output is not None,
             "result": str(result),
             "created_at": _now(),

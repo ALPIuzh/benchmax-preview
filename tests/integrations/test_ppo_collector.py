@@ -1,17 +1,21 @@
 """Compare buffered PPO rollouts with the upstream collector, field by field."""
 
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import patch
 
+import numpy as np
 import pytest
 
 pytest.importorskip("benchmarl")
 
 import torch
+from benchmarl.experiment import Experiment
 
 from benchmax import PolicyProfile, load_game
 from benchmax.integrations.benchmarl.collector import _PPOCollector
-from benchmax.integrations.benchmarl.training import _create_experiment
-from benchmax.training.algorithm import load_training_function
+from benchmax.integrations.benchmarl.ppo import _BufferedPPOExperiment
+from benchmax.integrations.benchmarl.training import _build_settings, _create_experiment
 
 GAMES = [
     "rock_paper_scissors",
@@ -47,13 +51,15 @@ def compare_collectors(
             "share_policy_params": share,
         },
     }
-    function = load_training_function(algorithm, total_frames=3 * frames, params=params, cuda_graphs=False)
+    function = _build_settings(name=algorithm.removeprefix("benchmarl."), total_frames=3 * frames,
+                               params=params, cuda_graphs=False)
     for key, value in (model or {}).items():
         setattr(function.model, key, value)
-    experiment = _create_experiment(
-        game, function, seed=17, device="cpu", output_dir=str(tmp_path),
-        response_player=response_player, opponents=opponents,
-    )
+    with patch.object(_BufferedPPOExperiment, "_setup_collector", Experiment._setup_collector):
+        experiment = _create_experiment(
+            game, function, seed=17, device="cpu", output_dir=str(tmp_path),
+            response_player=response_player, opponents=opponents,
+        )
     optimized = _PPOCollector(
         experiment.env_func,
         experiment.policy,
@@ -75,9 +81,11 @@ def compare_collectors(
             # Exercise reset/bootstrap semantics independently of the built-in
             # games, some of which intentionally never truncate.
             for collector in (reference, optimized):
-                for env in collector.env.base_env._envs:
-                    step = env.step
-                    env.step = lambda actions, step=step: replace(step(actions), terminated=False, truncated=True)
+                env = collector.env.base_env._env
+                step = env.step
+                env.step = lambda actions, step=step, **kwargs: replace(
+                    step(actions, **kwargs), terminated=np.zeros(4, dtype=bool), truncated=np.ones(4, dtype=bool)
+                )
         left_iter, right_iter = iter(reference), iter(optimized)
         first = snapshot = None
         for index in range(3):
@@ -127,8 +135,8 @@ def compare_collectors(
 @pytest.mark.parametrize("game_name,algorithm,share", [
     (game, algorithm, share) for game in GAMES
     for algorithm, share in (
-        [("ippo", True), ("ippo", False), ("mappo", True), ("mappo", False)]
-        if game in {"rock_paper_scissors", "kuhn_poker", "gridworld_3x3"} else [("mappo", False)]
+        [("benchmarl.ippo", True), ("benchmarl.ippo", False), ("benchmarl.mappo", True), ("benchmarl.mappo", False)]
+        if game == "kuhn_poker" else [("benchmarl.mappo", False)]
     )
 ])
 def test_buffered_rollouts_match_upstream(game_name, algorithm, share, tmp_path):
@@ -149,13 +157,13 @@ def test_response_rollouts_keep_opponents_frozen_and_match_upstream(game_name, p
         return weights / weights.sum(axis=1, keepdims=True)
 
     compare_collectors(
-        game, "mappo", False, tmp_path, response_player=player, opponents=PolicyProfile(opponent),
+        game, "benchmarl.mappo", False, tmp_path, response_player=player, opponents=PolicyProfile(opponent),
         buffered=game.discount is None,
     )
     assert calls
 
 
-@pytest.mark.parametrize("algorithm", ["ippo", "mappo"])
+@pytest.mark.parametrize("algorithm", ["benchmarl.ippo", "benchmarl.mappo"])
 def test_truncated_rows_keep_bootstrap_observations(algorithm, tmp_path):
     compare_collectors(load_game("gridworld_3x3"), algorithm, False, tmp_path, frames=32, truncate=True)
 
@@ -163,13 +171,13 @@ def test_truncated_rows_keep_bootstrap_observations(algorithm, tmp_path):
 def test_reordered_actions_and_single_step_rollouts(tmp_path):
     game = load_game("rock_paper_scissors")
     game.action_spaces = {player: (2, 1, 0) for player in game.players}
-    compare_collectors(game, "mappo", True, tmp_path, frames=4)
+    compare_collectors(game, "benchmarl.mappo", True, tmp_path, frames=4)
 
 
 def test_layer_norm_and_relu_keep_the_same_inference(tmp_path):
     compare_collectors(
         load_game("kuhn_poker"),
-        "mappo",
+        "benchmarl.mappo",
         False,
         tmp_path,
         model={
@@ -186,4 +194,26 @@ def test_additional_environment_transforms_use_upstream_rollout(monkeypatch, tmp
     from benchmax.integrations.benchmarl.env import _BenchmaxTask
 
     monkeypatch.setattr(_BenchmaxTask, "get_env_transforms", lambda self, env: [StepCounter(max_steps=3)])
-    compare_collectors(load_game("gridworld_3x3"), "mappo", True, tmp_path, buffered=False)
+    compare_collectors(load_game("gridworld_3x3"), "benchmarl.mappo", True, tmp_path, buffered=False)
+
+
+def test_encoding_masks_inactive_inputs_and_preserves_unselected_buffer_rows():
+    collector = SimpleNamespace(
+        _players=(0,), _groups={0: "player_0"}, _base=SimpleNamespace(_num_envs=3, _use_state=False)
+    )
+    observations = np.full((3, 1, 3), -1., dtype=np.float32)
+    masks = np.zeros((3, 1, 2), dtype=bool)
+    arrays = {("player_0", "observation"): observations, ("player_0", "action_mask"): masks}
+    arrays.update({key: np.zeros((3, 1), dtype=bool) for key in ("done", "terminated", "truncated")})
+    step = SimpleNamespace(
+        observations={0: np.array([[1., 2.], [3., 4.], [5., 6.]])},
+        players_to_act={0: np.array([True, True, False])},
+        legal_action_masks={0: np.array([[False, True], [True, True], [True, True]])},
+        terminated=np.array([False, False, True]), truncated=np.zeros(3, dtype=bool),
+    )
+
+    _PPOCollector._encode_batch(collector, arrays, step, rows=np.array([0, 2]))
+
+    np.testing.assert_array_equal(observations[:, 0], [[1., 2., 1.], [-1., -1., -1.], [0., 0., 0.]])
+    np.testing.assert_array_equal(masks[:, 0], [[False, True], [False, False], [True, False]])
+    np.testing.assert_array_equal(arrays["done"][:, 0], [False, False, True])

@@ -9,6 +9,7 @@ import sys
 import threading
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +18,8 @@ from benchmax.execution.specs import EvaluationSpec, TrainingSpec, _ArtifactMeta
 from benchmax.execution.targets.local import LocalJobService
 from benchmax.execution.targets.local import service as execution_local
 from benchmax.execution.targets.service import JobError, JobFailedError, JobTimeoutError
+from benchmax.utils.hashing import _sha256_file
+from benchmax.utils.json import write_document
 from tests.execution.jobs._helpers import _execute, _result
 
 
@@ -302,3 +305,36 @@ def test_job_ids_cannot_escape_the_run_store(local_service, tmp_path: Path) -> N
 
     with pytest.raises(JobError, match="invalid job ID"):
         service.open("../../another-directory")
+
+
+def test_dead_attempt_recovers_a_valid_result_before_releasing_output(tmp_path, monkeypatch):
+    local_service = LocalJobService(tmp_path / "runs", launcher=lambda *args: 4242)
+    monkeypatch.setattr(execution_local, "_process_alive", lambda pid, identity=None: False)
+    spec = TrainingSpec.create(game="rock_paper_scissors", seed=7)
+    output = tmp_path / "recovered.json"
+    job = local_service.submit(spec, output=output)
+    run = job.run_directory
+    (run / "state.json").write_text(json.dumps({"state": "running"}))
+    write_document(_result(spec), run / "result.json")
+    original_result = (run / "result.json").stat()
+
+    assert job.state == "succeeded"
+    recovered_result = (run / "result.json").stat()
+    assert (recovered_result.st_ino, recovered_result.st_mtime_ns) == (original_result.st_ino, original_result.st_mtime_ns)
+    state = json.loads((run / "state.json").read_text())
+    assert state["reconciled"] is True
+    assert state["result_sha256"] == _sha256_file(output) == _sha256_file(run / "result.json")
+    assert not any((run.parent / ".output-reservations").iterdir())
+
+
+@pytest.mark.parametrize("proc_available", [True, False])
+def test_zombie_process_is_not_considered_alive(monkeypatch, proc_available):
+    def process_stat(path, *args, **kwargs):
+        if not proc_available:
+            raise FileNotFoundError(path)
+        return "123 (name with spaces) Z 1"
+
+    monkeypatch.setattr(Path, "read_text", process_stat)
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: SimpleNamespace(stdout="Z+"))
+    monkeypatch.setattr(os, "kill", lambda *args: pytest.fail("zombies must not be probed as live processes"))
+    assert not execution_local._process_alive(123)

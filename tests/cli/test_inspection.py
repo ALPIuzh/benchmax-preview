@@ -50,7 +50,7 @@ def test_fresh_lightweight_client_inspects_persisted_target(tmp_path):
     assert process.returncode == 0, process.stdout + process.stderr
     assert "Target: university" in process.stdout
     assert "availability  available" in process.stdout
-    assert "benchmarl" in process.stdout
+    assert "backend       auto" in process.stdout
     assert "login environment" in process.stdout
     assert not Path(target.runs).exists()
 
@@ -79,13 +79,12 @@ def test_probe_failures_are_distinct_from_unavailable(tmp_path, monkeypatch, cap
 
 
 def test_target_inspection_reuses_local_description_without_constructing_work(tmp_path, capsys, monkeypatch):
-    from benchmax.training.cfr import CFRTrainingFunction
+    from benchmax.training.cfr import _CFRAlgorithm
 
     def unexpected(*args, **kwargs):
         pytest.fail("inspection must not construct or execute training")
 
-    monkeypatch.setattr(CFRTrainingFunction, "__init__", unexpected)
-    monkeypatch.setattr(CFRTrainingFunction, "__call__", unexpected)
+    monkeypatch.setattr(_CFRAlgorithm, "__init__", unexpected)
     destination = LocalTarget(runs=tmp_path / "runs").register("here")
     assert cli.main(["show", "cfr"]) == 0
     local = capsys.readouterr().out

@@ -26,8 +26,10 @@ from benchmax.config import (
     is_provider_entry,
     list_names,
 )
+from benchmax.execution.targets.registry import list_available_targets, load_target
+from benchmax.execution.targets.service import available_target_adapters
 from benchmax.providers import PROVIDERS
-from benchmax.registry import _inspect_entry
+from benchmax.registry import _backend_of, _inspect_entry
 
 from ._render import heading, table
 
@@ -67,6 +69,8 @@ def _origin(name: str, definition: DictConfig, provider: str) -> str:
         return f"from {provider}"
 
     if extends := definition.get(_EXTENDS_KEY):
+        if str(extends).startswith("_"):
+            return "implemented in benchmax"
         if not definition.get(_PARAMS_KEY):
             return f"based on {extends}"
 
@@ -75,7 +79,7 @@ def _origin(name: str, definition: DictConfig, provider: str) -> str:
     if source := definition.get(_SOURCE_KEY):
         return f"{source}, with some parameters changed"
 
-    return "implemented in benchmax"
+    return f"implemented in {provider}"
 
 
 def providers() -> int:
@@ -100,9 +104,6 @@ def providers() -> int:
 def targets() -> int:
     """List named targets and installed adapter schemes."""
 
-    from benchmax.execution.targets.registry import list_available_targets
-    from benchmax.execution.targets.service import available_target_adapters
-
     rows = [[name] for name in list_available_targets()]
     print("\n".join(table(["target"], rows, indent="  ")))
     print("Adapters: " + ", ".join(available_target_adapters()))
@@ -113,7 +114,7 @@ def _from_provider(group: str, name: str) -> str:
     """Where this name comes from, and how it relates to it."""
     definition = entry_definition(group, name)
     if alias := definition.get(_EXTENDS_KEY):
-        return f"{alias} (alias)"
+        return f"{alias} (alias)" if is_provider_entry(alias) else ""
 
     if source := definition.get(_SOURCE_KEY):
         return str(source)
@@ -121,7 +122,7 @@ def _from_provider(group: str, name: str) -> str:
     return ""
 
 
-def _entries(group: str, show_all: bool) -> int:
+def _entries(group: str, show_all: bool, backend: str | None = None) -> int:
     """List configured entries, then the other entries providers can supply."""
 
     print("\n".join(_paragraphs(
@@ -132,11 +133,16 @@ def _entries(group: str, show_all: bool) -> int:
     print(heading(f"These {group}s are configured and tested."))
     print()
 
-    configured = list_names(group)
+    configured = {name: _resolve(group, name) for name in list_names(group)}
+    backends = {name: _backend_of(name, config) for name, config in configured.items()}
+    if backend is not None:
+        configured = {name: config for name, config in configured.items() if backends[name] == backend}
+
     print("\n".join(table(
-        [group, "from provider", "evaluator"],
+        [group, "from provider", "backend", "evaluator"],
         [
-            [name, _from_provider(group, name), _evaluator_of(_resolve(group, name)) if group == "game" else ""]
+            [name, _from_provider(group, name), backends[name],
+             _evaluator_of(configured[name]) if group == "game" else ""]
             for name in configured if not is_provider_entry(name)
         ],
         indent="  ",
@@ -144,10 +150,8 @@ def _entries(group: str, show_all: bool) -> int:
     print()
 
     for name, provider in PROVIDERS.items():
-        if group not in provider.supplies or not provider.available:
-            continue
-
-        if provider.implementation is None:
+        provider_module = provider.implementation_for(group)
+        if provider_module is None or not provider.available:
             continue
 
         own = [entry.partition(".")[2] for entry in configured if entry.startswith(f"{name}.")]
@@ -158,27 +162,29 @@ def _entries(group: str, show_all: bool) -> int:
             print()
             print(f"  {name}.{{name}}")
             print("\n".join(table(
-                [group, "evaluator"],
+                [group, "backend", "evaluator"],
                 [
-                    [entry, _evaluator_of(_resolve(group, f"{name}.{entry}")) if group == "game" else ""]
+                    [entry, backends[f"{name}.{entry}"],
+                     _evaluator_of(configured[f"{name}.{entry}"]) if group == "game" else ""]
                     for entry in own
                 ],
             )))
             print()
 
-        module = importlib.import_module(provider.implementation)
-        rest = [e for e in module.available_entries() if e not in own]
-        print(heading(f"These {group}s are not configured but loadable."))
-        print()
-
-        if not show_all:
-            print(
-                f"  {name} supplies {len(rest)} of them. Use --all to list "
-                f"them,\n  or benchmax show {name}.<name>."
-            )
+        if backend is not None and provider.backend != backend:
             continue
 
-        print(f"  {name}.{{name}}")
+        if not show_all:
+            print(f"  Use --all to discover other {group}s from {name}, or benchmax show {name}.<name>.")
+            continue
+
+        module = importlib.import_module(provider_module)
+        rest = [e for e in module.available_entries() if e not in own]
+        if not rest:
+            continue
+        print(heading(f"Additional {group}s reported by {name}."))
+        print()
+        print(f"  {name}.{{name}} (backend: {provider.backend})")
         print(textwrap.fill(
             ", ".join(rest), width=_WIDTH, initial_indent="    ", subsequent_indent="    ", break_on_hyphens=False
         ))
@@ -204,8 +210,6 @@ def show(
     """Describe one game, algorithm, or evaluator."""
 
     if target is not None:
-        from benchmax.execution.targets.registry import load_target
-
         destination = load_target(target)
         try:
             report = destination.service().inspect_algorithm(name)
@@ -256,6 +260,9 @@ def _show_entry(report: dict[str, Any]) -> int:
 
     facts = [["availability", "available"]]
 
+    if group in ("game", "algorithm"):
+        facts.append(["backend", _backend_of(name, config)])
+
     if group == "game":
         facts.append(["evaluator", _evaluator_of(config)])
 
@@ -280,18 +287,20 @@ def _show_entry(report: dict[str, Any]) -> int:
 
 
 def games(
-    *, all: Annotated[bool, Parameter(negative=(), help="Also list provider games not configured by BenchMAX.")] = False
+    *, all: Annotated[bool, Parameter(negative=(), help="Also list provider games not configured by BenchMAX.")] = False,
+    backend: Annotated[str | None, Parameter(help="Filter by native backend, e.g. jax, numpy, or cpp.")] = None
 ) -> int:
     """List games available to this installation."""
 
-    return _entries("game", all)
+    return _entries("game", all, backend)
 
 
 def algorithms(
     *, all: Annotated[
         bool, Parameter(negative=(), help="Also list provider algorithms not configured by BenchMAX.")
-    ] = False
+    ] = False,
+    backend: Annotated[str | None, Parameter(help="Filter by native backend, e.g. jax or torch.")] = None
 ) -> int:
     """List training algorithms available to this installation."""
 
-    return _entries("algorithm", all)
+    return _entries("algorithm", all, backend)

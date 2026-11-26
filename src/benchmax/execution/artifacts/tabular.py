@@ -11,7 +11,7 @@ from benchmax.execution.artifacts.arrays import (  # isort: skip
     _inspect_tensor_archive, _read_tensor_array, _write_array_policy)
 from benchmax.execution.artifacts.interface import _load_policy_game, _PolicyInterface
 from benchmax.execution.artifacts.policies import DEFAULT_MAX_POLICY_TENSOR_BYTES, ArtifactError
-from benchmax.execution.specs import _ArtifactMetadata, _training_game_entry
+from benchmax.execution.specs import _ArtifactMetadata, _policy_game_document
 from benchmax.policy import PolicyProfile, _TabularPolicyProfile, _validate_batched_distribution
 
 POLICY_FORMAT = "benchmax.tabular-policy.npz"
@@ -88,7 +88,7 @@ def validate_policy_document(path, manifest, *, max_tensor_bytes=DEFAULT_MAX_POL
 
 def load_policy_document(path, manifest, source, *, expected_game, max_tensor_bytes=DEFAULT_MAX_POLICY_TENSOR_BYTES):
     tensor_path, entries, interface = _inspect(path, manifest, max_tensor_bytes)
-    if _training_game_entry(source.game) != _training_game_entry(expected_game):
+    if _policy_game_document(source.game) != _policy_game_document(expected_game):
         raise ArtifactError(f"tabular policy is incompatible with game {expected_game.name!r}")
 
     game = _load_policy_game(expected_game)

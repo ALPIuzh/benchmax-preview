@@ -320,7 +320,7 @@ def test_result_publication_and_cancellation_are_serialized(local, monkeypatch):
         finally:
             returned.set()
 
-    monkeypatch.setattr("benchmax.execution.targets.local.attempt._publish_result", publish)
+    monkeypatch.setattr("benchmax.execution.targets.service._publish_result", publish)
     monkeypatch.setattr(cancellation.os, "killpg", lambda *a: pytest.fail("completed job must not be signalled"))
     worker = threading.Thread(target=attempt, daemon=True)
     worker.start()

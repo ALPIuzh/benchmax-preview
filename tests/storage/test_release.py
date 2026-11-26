@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import subprocess
 from dataclasses import replace
+from email.message import Message
+from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 
 import pytest
 
+from benchmax import release as module
 from benchmax.release import LibraryRelease
 from tests import REPOSITORY
 
@@ -35,8 +38,6 @@ def test_invalid_release_documents_are_rejected(document: object) -> None:
 
 @pytest.mark.parametrize("tracked", [True, False], ids=["source-checkout", "installed-wheel"])
 def test_provenance_only_uses_git_for_tracked_library_source(tmp_path, monkeypatch, tracked):
-    from benchmax import release as module
-
     (tmp_path / ".git").mkdir()
     source = tmp_path / ("src/benchmax/release.py" if tracked else ".venv/lib/site-packages/benchmax/release.py")
     monkeypatch.setattr(module, "__file__", str(source))
@@ -59,3 +60,22 @@ def test_provenance_only_uses_git_for_tracked_library_source(tmp_path, monkeypat
     assert provenance["source_revision"] == ("a" * 40 if tracked else None)
     assert ("working_tree_dirty" in provenance) is tracked
     assert len(calls) == (3 if tracked else 1)
+
+
+def test_provenance_discovers_declared_extras_and_skips_uninstalled_packages(monkeypatch):
+    metadata = Message()
+    metadata["Provides-Extra"] = "custom-runtime"
+    monkeypatch.setattr(module, "metadata", lambda name: metadata)
+    monkeypatch.setattr(module, "requires", lambda name: [
+        "base-package", 'custom-package; extra == "custom-runtime"',
+        'missing-package; extra == "custom-runtime"', 'wrong-platform; sys_platform == "nonexistent"',
+    ])
+    installed = {"benchmax": "0.1.0", "base-package": "1.0", "custom-package": "2.0"}
+
+    def version(name):
+        if name not in installed:
+            raise PackageNotFoundError(name)
+        return installed[name]
+
+    monkeypatch.setattr(module, "version", version)
+    assert module.capture_producer()["provenance"]["packages"] == installed

@@ -2,6 +2,8 @@
 !pyproject.toml
 !uv.lock
 !README.md
+!LICENSE
+!CITATION.cff
 !CMakeLists.txt
 !.github/
 !.github/scripts/

@@ -12,6 +12,7 @@ from importlib.metadata import EntryPoint, entry_points
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
+from benchmax.execution.artifacts.results import WorkloadResult
 from benchmax.execution.specs import EntrySpec, TrainingSpec, _ArtifactMetadata, workload_from_document
 from benchmax.policy import PolicyProfile, _attach_policy_metadata
 from benchmax.utils.hashing import _digest_bytes, _is_sha256
@@ -149,6 +150,11 @@ def resolve_policy_artifact(
         if remaining_redirects == 0:
             raise ArtifactError("policy document reference depth exceeds four")
 
+        try:
+            WorkloadResult.from_document(document)
+        except (TypeError, ValueError) as error:
+            raise ArtifactError(f"training result {path} is invalid: {error}") from error
+
         nested = document.get("policy")
         if not isinstance(nested, Mapping):
             raise ArtifactError(f"training result {path} has no policy reference")
@@ -265,12 +271,17 @@ def _copy_policy_files(reference: _ArtifactMetadata, destination: Path) -> _Arti
 
     destination.mkdir(parents=True, exist_ok=False)
 
-    for path in paths:
-        shutil.copyfile(path, destination / path.name)
+    try:
+        expected = _ArtifactMetadata.from_path(manifest_path)
+        for path in paths:
+            shutil.copyfile(path, destination / path.name)
 
-    copied = _ArtifactMetadata.from_path(destination / manifest_path.name)
-    if copied.digest != reference.digest:
-        raise ArtifactError("copied policy manifest differs from the completed result")
+        copied = _ArtifactMetadata.from_path(destination / manifest_path.name)
+        if copied.digest != expected.digest:
+            raise ArtifactError("copied policy manifest differs from the source")
 
-    validate_policy_artifact(copied)
-    return copied
+        validate_policy_artifact(copied)
+        return copied
+    except BaseException:
+        shutil.rmtree(destination)
+        raise

@@ -5,6 +5,7 @@ from __future__ import annotations
 import tempfile
 import zipfile
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -162,14 +163,14 @@ def load_policy_document(
     except SpecError as error:
         raise ArtifactError(f"policy workload is incompatible: {error}") from error
 
-    from benchmax.integrations.benchmarl.env import _BenchMARLPolicyProfile, _group_name
-    from benchmax.integrations.benchmarl.training import _create_experiment, load_benchmarl_training_function
+    from benchmax.integrations.benchmarl.env import _BenchMARLPolicyProfile, _restore_group_policies
+    from benchmax.integrations.benchmarl.training import _benchmarl_settings, _create_experiment
     from benchmax.registry import load_game
 
-    training_function = load_benchmarl_training_function(training)
     game_overrides = expected_game.overrides
     game_overrides["evaluator"] = None
     game = load_game(expected_game.name, **game_overrides)
+    settings = replace(_benchmarl_settings(training, game=game), sampling_device="cpu")
     stored_interface = _PolicyInterface.from_document(manifest.get("policy_interface"))
     if stored_interface != _PolicyInterface.from_game(game):
         raise ArtifactError(f"policy interface is incompatible with game {expected_game.name!r}")
@@ -178,16 +179,14 @@ def load_policy_document(
 
     with tempfile.TemporaryDirectory(prefix="benchmax-policy-load-") as output_dir:
         experiment = _create_experiment(
-            game, training_function, seed=training.seed, device="cpu", output_dir=output_dir
+            game, settings, seed=training.seed, device="cpu", output_dir=output_dir
         )
 
         try:
-            if set(states) != set(game.players):
-                raise ArtifactError("policy artifact players do not match the registered game")
-
-            for player in game.players:
-                experiment.group_policies[_group_name(player)].load_state_dict(states[player], strict=True)
-
+            try:
+                _restore_group_policies(experiment, game, states)
+            except ValueError as error:
+                raise ArtifactError(str(error)) from error
             profile = PolicyProfile(_BenchMARLPolicyProfile(experiment, game))
         finally:
             experiment.close()

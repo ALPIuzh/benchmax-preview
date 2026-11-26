@@ -45,9 +45,9 @@ def test_search_leaves_environment_unchanged_and_returns_legal_moves() -> None:
     before = env.spiel_state().serialize()
     session = OpenSpielMCTSOpponent(max_simulations=20).open(game)
 
-    action, = session.act([env], [Random(0)])
+    action, = session.act(env, [0], [Random(0)])
 
-    assert action in step.legal_actions[0]
+    assert step.legal_action_masks[0][0, game.action_spaces[0].index(action)]
     assert env.spiel_state().serialize() == before
     assert session.is_perfect is False
     assert session.game_value() is None

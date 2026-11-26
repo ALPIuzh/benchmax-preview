@@ -132,18 +132,24 @@ class Gridworld(TabularZeroSumMarkovGame):
                 )
 
             layout_seed = resolve_seed(seed, purpose=f"{name!r} layout")
-            draw = numpy_generator(layout_seed).choice(cells, size=3, replace=False)
-            drawn = {
-                "goal": divmod(int(draw[0]), columns),
-                "initial_state": (
-                    divmod(int(draw[1]), columns),
-                    divmod(int(draw[2]), columns),
-                ),
-            }
-            goal = drawn["goal"] if goal is None else goal
-            initial_state = (
-                drawn["initial_state"] if initial_state is None else initial_state
-            )
+            provided = [] if initial_state is None else list(initial_state)
+            if goal is not None:
+                provided.append(goal)
+
+            if any(not self._on_grid(position) for position in provided):
+                raise ValueError("provided layout cells are off the grid")
+
+            occupied = {self._cell(position) for position in provided}
+            available = [cell for cell in range(cells) if cell not in occupied]
+            count = (1 if goal is None else 0) + (2 if initial_state is None else 0)
+            draw = iter(numpy_generator(layout_seed).choice(available, size=count, replace=False))
+            if goal is None:
+                goal = divmod(int(next(draw)), columns)
+                drawn["goal"] = goal
+
+            if initial_state is None:
+                initial_state = tuple(divmod(int(next(draw)), columns) for _ in range(2))
+                drawn["initial_state"] = initial_state
 
         # What this gridworld is, rather than what it was asked for: a drawn
         # layout is recorded here so the game can be named again afterwards,
@@ -160,7 +166,7 @@ class Gridworld(TabularZeroSumMarkovGame):
             for first, second in itertools.product(range(rows * columns), repeat=2)
             if first != second
         ]
-        index = {state: position for position, state in enumerate(self.states)}
+        index = self._state_index = {state: position for position, state in enumerate(self.states)}
 
         if len(initial_state) != 2 or not all(
             self._on_grid(position) for position in initial_state
@@ -208,7 +214,7 @@ class Gridworld(TabularZeroSumMarkovGame):
         if cells[0] == cells[1]:
             raise ValueError("both agents cannot occupy one cell")
 
-        return self.states.index(cells)
+        return self._state_index[cells]
 
     def _on_grid(self, position: Sequence[int]) -> bool:
         return (

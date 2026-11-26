@@ -8,7 +8,7 @@ kuhn_poker:
 dark_hex_3x3:
   _extends_: openspiel.dark_hex
   name: dark_hex_3x3
-  _fixed_params_: [board_size, num_rows, num_cols]
+  _fixed_params_: [board_size, num_rows, num_cols, gameversion]
 
 phantom_tic_tac_toe:
   _extends_: openspiel.phantom_ttt

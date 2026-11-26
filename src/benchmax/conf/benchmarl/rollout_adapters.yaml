@@ -1,0 +1,2 @@
+# Optional rollout adapter classes by BenchMARL environment family.
+vmas: benchmax.integrations.benchmarl.vmas._VmasRolloutRow

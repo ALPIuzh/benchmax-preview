@@ -14,14 +14,18 @@ def test_general_sum_matrix_game_needs_only_payoff_tensors_for_dynamics() -> Non
         name="coordination", rewards={0: np.array([[2.0, 0.0], [0.0, 1.0]]), 1: np.array([[1.0, 0.0], [0.0, 2.0]])}
     )
 
-    env = game.new_env()
+    env = game.new_env(batch_size=2)
     time_step = env.reset()
-    assert time_step.players_to_act == (0, 1)
-    assert time_step.legal_actions == {0: (0, 1), 1: (0, 1)}
 
-    time_step = env.step({0: 1, 1: 1})
-    assert time_step.rewards == {0: 1.0, 1: 2.0}
-    assert time_step.terminated is True
+    for player in game.players:
+        np.testing.assert_array_equal(time_step.observations[player], [[0.0], [0.0]])
+        np.testing.assert_array_equal(time_step.players_to_act[player], [True, True])
+        np.testing.assert_array_equal(time_step.legal_action_masks[player], [[True, True], [True, True]])
+
+    time_step = env.step({0: np.array([0, 1]), 1: np.array([1, 1])})
+    np.testing.assert_array_equal(time_step.rewards[0], [0.0, 1.0])
+    np.testing.assert_array_equal(time_step.rewards[1], [0.0, 2.0])
+    np.testing.assert_array_equal(time_step.terminated, [True, True])
 
 
 def test_payoff_axes_follow_sorted_player_ids() -> None:
@@ -172,3 +176,14 @@ def test_registered_matrix_games_inherit_the_matrix_evaluator_configuration() ->
 def test_registered_matrix_game_payoffs_cannot_be_overridden() -> None:
     with pytest.raises(FixedParameterError, match="payoffs"):
         load_game("rock_paper_scissors", payoffs=[[0.0]])
+
+
+def test_rejected_joint_action_preserves_state():
+    env = load_game("rock_paper_scissors").new_env(2)
+    env.reset()
+    before = env.state().copy()
+    with pytest.raises(ValueError, match="illegal action"):
+        env.step({0: np.array([1, 2]), 1: np.array([0, 99])})
+    np.testing.assert_array_equal(env.state(), before)
+    result = env.step({0: np.array([1, 2]), 1: np.array([0, 1])})
+    np.testing.assert_array_equal(result.rewards[0], [1, 1])

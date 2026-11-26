@@ -1,13 +1,16 @@
-# Bare names for BenchMARL's algorithms. These are aliases: the algorithm is
-# BenchMARL's, with BenchMARL's own defaults.
-#
-# Per-game tuning snapshots are separate, editable entries in presets/.
-# Selecting an alias keeps the provider's defaults.
+# Bare algorithm names. ippo and mappo pick the JAX or Torch implementation from the game.
+# Provider names such as benchmarl.ippo and the tuned presets keep their own settings.
 ippo:
-  _extends_: benchmarl.ippo
+  _target_: benchmax.training.ppo.PPOTrainingFunction
+  backend: auto
+  centralized_critic: false
+  _fixed_: [centralized_critic]
 
 mappo:
-  _extends_: benchmarl.mappo
+  _target_: benchmax.training.ppo.PPOTrainingFunction
+  backend: auto
+  centralized_critic: true
+  _fixed_: [centralized_critic]
 
 iql:
   _extends_: benchmarl.iql

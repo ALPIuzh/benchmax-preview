@@ -14,6 +14,7 @@ from importlib.resources import files
 from omegaconf import OmegaConf
 
 from benchmax.core import Game
+from benchmax.execution.specs import _policy_game_document
 from benchmax.policy import PolicyProfile
 from benchmax.storage import (
     STRICT_REQUIREMENTS,
@@ -22,9 +23,8 @@ from benchmax.storage import (
     PolicyNotFoundError,
     StorageError,
 )
-from benchmax.storage._policy_record import _game_document, _game_entry
+from benchmax.storage._policy_record import _game_entry
 from benchmax.storage.reference import _policy_reference
-from benchmax.storage.store import _entry_configuration
 
 
 def _expert_references() -> tuple[str, dict[str, str]]:
@@ -47,8 +47,8 @@ def load_expert(
     shipped configuration, rather than ranked again against the live bucket.
     They are best-found policies, not guaranteed equilibria.
 
-    ``token=None`` uses the saved Hugging Face login or ``HF_TOKEN``. The current
-    collection is private and requires read access. Verified downloads use the
+    The preview collection is public. Pass ``token=False`` to read it anonymously.
+    Verified downloads use the
     normal storage cache (or ``cache_dir``), including offline reuse after the
     first successful load. Neural experts require ``benchmax[training]``.
 
@@ -67,8 +67,7 @@ def load_expert(
     identity = ObjectReference(references[name])
     store = HuggingFaceStore(bucket_id, token=token, cache_dir=cache_dir, requirements=STRICT_REQUIREMENTS)
     record = store._reference_record(identity)
-    if (_entry_configuration(_game_document(requested))
-            != _entry_configuration(_game_document(record.training.game))):
+    if _policy_game_document(requested) != _policy_game_document(record.training.game):
         raise ValueError(f"the pinned expert for {name!r} does not match the requested game configuration")
 
     reference = _policy_reference(store, identity, record.training)

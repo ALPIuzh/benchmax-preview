@@ -38,7 +38,7 @@ def test_evaluation_result_has_an_explicit_stable_json_contract() -> None:
 
 def test_evaluation_result_reports_nonportable_metrics_with_their_location() -> None:
     with pytest.raises(ResultError, match="metrics.value"):
-        WorkloadResult.evaluation(_DIGEST, {"value": np.float32(0.5)})
+        WorkloadResult.evaluation(_DIGEST, {"value": np.array([0.5])})
 
 
 def test_training_result_requires_a_content_pinned_policy() -> None:
@@ -79,3 +79,10 @@ def test_evaluation_provenance_rejects_non_json_values(value):
     spec = EvaluationSpec.create(game="rock_paper_scissors", policy=_ArtifactMetadata("policy.json", "1" * 64))
     with pytest.raises(ResultError, match="JSON data"):
         WorkloadResult.evaluation(spec.digest, {}, workload=spec, provenance={"invalid": value})
+
+
+@pytest.mark.parametrize("value", [np.float32(.5), np.float64(.5), np.int64(2), np.bool_(True)])
+def test_evaluation_result_accepts_numpy_scalars(value):
+    restored = WorkloadResult.evaluation(_DIGEST, {"value": value}).metrics["value"]
+    assert restored == value.item()
+    assert type(restored) is type(value.item())

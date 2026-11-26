@@ -49,7 +49,7 @@ import json
 import random as stdlib_random
 import secrets
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 
 import numpy as np
 
@@ -161,6 +161,30 @@ def python_generator(seed: int) -> stdlib_random.Random:
     """Create an isolated standard-library generator without fresh entropy."""
 
     return stdlib_random.Random(validate_seed(seed))
+
+
+def _row_seeds(seed: int | Sequence[int] | np.ndarray, namespace: str, count: int) -> tuple[int, ...]:
+    if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+        raise ValueError("stream count must be a non-negative integer")
+
+    if isinstance(seed, (Sequence, np.ndarray)) and not isinstance(seed, (str, bytes)):
+        if len(seed) != count:
+            raise ValueError(f"expected {count} row seeds, got {len(seed)}")
+        # A row seeded with s matches a one-row environment seeded with s, wherever it sits in the batch.
+        return tuple(derive_seed(int(value) if isinstance(value, np.integer) else value, namespace, 0) for value in seed)
+
+    seed = validate_seed(int(seed) if isinstance(seed, np.integer) else seed)
+    return tuple(derive_seed(seed, namespace, row) for row in range(count))
+
+
+def numpy_streams(seed: int | Sequence[int] | np.ndarray, namespace: str, count: int) -> tuple[np.random.Generator, ...]:
+    """Create one NumPy stream per row from a batch seed or from per-row seeds."""
+    return tuple(numpy_generator(value) for value in _row_seeds(seed, namespace, count))
+
+
+def python_streams(seed: int | Sequence[int] | np.ndarray, namespace: str, count: int) -> tuple[stdlib_random.Random, ...]:
+    """Create one Python stream per row from a batch seed or from per-row seeds."""
+    return tuple(python_generator(value) for value in _row_seeds(seed, namespace, count))
 
 
 def seed_process(seed: int) -> None:

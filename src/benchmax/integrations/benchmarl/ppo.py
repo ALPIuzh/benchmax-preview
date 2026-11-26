@@ -70,20 +70,51 @@ class _CudaGraphUpdate:
             return self.output.clone()
 
 
-def _can_use_cuda_graphs(algorithm, config, model) -> bool:
-    """Keep custom models/optimizers and other algorithms on the upstream path."""
+def _can_use_buffered_collector(algorithm, model) -> bool:
+    """Trace only the supported feed-forward PPO models."""
     return (
         type(algorithm) in (IppoConfig, MappoConfig)
-        and torch.device(config.train_device).type == "cuda"
         and model.layer_class is torch.nn.Linear
         and model.activation_class in (torch.nn.Tanh, torch.nn.ReLU, torch.nn.ELU, torch.nn.GELU, torch.nn.SiLU)
         and model.norm_class in (None, torch.nn.LayerNorm)
+    )
+
+
+def _can_use_cuda_graphs(algorithm, config, model) -> bool:
+    """Keep custom models/optimizers and other algorithms on the upstream path."""
+    return (
+        _can_use_buffered_collector(algorithm, model)
+        and torch.device(config.train_device).type == "cuda"
         and not config.adam_extra_kwargs.get("differentiable", False)
         and config.adam_extra_kwargs.get("capturable", True)
     )
 
 
-class _PPOExperiment(Experiment):
+class _BufferedPPOExperiment(Experiment):
+    """Use buffered CPU collection with the upstream learner on any training device."""
+
+    def _setup_collector(self):
+        if self.config.collect_with_grad:
+            return super()._setup_collector()
+        from benchmax.integrations.benchmarl.collector import _PPOCollector
+
+        self.policy = self.algorithm.get_policy_for_collection()
+        self.group_policies = {
+            group: self.policy.select_subsequence(out_keys=[(group, "action")])[0]
+            for group in self.group_map
+        }
+        self.collector = _PPOCollector(
+            self.env_func,
+            self.policy,
+            device=self.config.sampling_device,
+            storing_device=self.config.sampling_device,
+            frames_per_batch=self.config.collected_frames_per_batch(self.on_policy),
+            total_frames=self.config.get_max_n_frames(self.on_policy),
+            init_random_frames=0,
+        )
+
+
+class _PPOExperiment(_BufferedPPOExperiment):
     """Reuse upstream PPO with buffered collection and CUDA minibatch execution."""
 
     def _setup_algorithm(self):
@@ -146,26 +177,6 @@ class _PPOExperiment(Experiment):
             for optimizer in self.optimizers[group].values():
                 for parameters in optimizer.param_groups:
                     parameters["capturable"] = True
-
-    def _setup_collector(self):
-        if self.config.collect_with_grad:
-            return super()._setup_collector()
-        from benchmax.integrations.benchmarl.collector import _PPOCollector
-
-        self.policy = self.algorithm.get_policy_for_collection()
-        self.group_policies = {
-            group: self.policy.select_subsequence(out_keys=[(group, "action")])[0]
-            for group in self.group_map
-        }
-        self.collector = _PPOCollector(
-            self.env_func,
-            self.policy,
-            device=self.config.sampling_device,
-            storing_device=self.config.sampling_device,
-            frames_per_batch=self.config.collected_frames_per_batch(self.on_policy),
-            total_frames=self.config.get_max_n_frames(self.on_policy),
-            init_random_frames=0,
-        )
 
     def _update(self, group: str, batch: TensorDictBase) -> TensorDictBase:
         optimizers = self.optimizers[group]

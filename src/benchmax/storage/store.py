@@ -8,24 +8,26 @@ import shutil
 import tempfile
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from benchmax.config import ConfigValue
 from benchmax.execution.artifacts.policies import (
-    POLICY_ANNOTATION_KEYS, ArtifactError, validate_policy_artifact, write_policy,
+    POLICY_ANNOTATION_KEYS, ArtifactError, load_policy as load_artifact, validate_policy_artifact, write_policy,
 )
 from benchmax.execution.jobs.reference import Reference
-from benchmax.execution.specs import EntrySpec, TrainingSpec, _ArtifactMetadata
+from benchmax.execution.specs import EntrySpec, TrainingSpec, _ArtifactMetadata, _policy_game_document
 from benchmax.policy import PolicyProfile
 from benchmax.release import LibraryRelease
+from benchmax.seeding import validate_seed
 from benchmax.storage._files import _atomic_blob
 from benchmax.storage._model import (
     AmbiguousPolicyError, BlobReference, BlobSource, CatalogEntry, CatalogQuery, ObjectReference,
     PolicyNotFoundError, StorageError,
 )
 from benchmax.storage._policy_record import (
-    _game_document, _game_entry, _policy_dimensions, _PolicyRecord,
+    _game_entry, _policy_dimensions, _PolicyRecord,
 )
 from benchmax.storage.requirements import DEFAULT_REQUIREMENTS, PolicyRequirements, PolicyValidation, metadata_errors
 from benchmax.utils.json import JsonObject, write_document
@@ -49,13 +51,16 @@ class Store(ABC):
     def _verified_blob_path(self, reference: BlobReference) -> Path: ...
 
     def find(self, query: CatalogQuery | None = None) -> tuple[CatalogEntry, ...]:
+        """Return the catalog entries matching ``query``, or every entry when it is omitted."""
         query = query or CatalogQuery()
         return tuple(entry for entry in self._catalog() if query.matches(entry))
 
     @abstractmethod
-    def read_document(self, reference: ObjectReference) -> JsonObject: ...
+    def read_document(self, reference: ObjectReference) -> JsonObject:
+        """Return the JSON document stored under ``reference``, after checking its digest."""
 
     def materialize_blob(self, reference: BlobReference, destination: str | os.PathLike[str]) -> Path:
+        """Copy a verified binary object to ``destination``, which must not exist yet, and return its path."""
         destination_path = Path(destination).expanduser().resolve()
         if destination_path.exists():
             raise FileExistsError(destination_path)
@@ -66,7 +71,12 @@ class Store(ABC):
     def publish(
         self, document: Mapping[str, object], *, dimensions: Mapping[str, str] | None = None,
         blobs: Mapping[BlobReference, BlobSource] | None = None,
-    ) -> CatalogEntry: ...
+    ) -> CatalogEntry:
+        """Store a JSON document with the binary objects it references, and list it in the catalog.
+
+        ``dimensions`` are the catalog fields that :meth:`find` filters on. Use :meth:`publish_policy` for policies,
+        which also validates them against the store's requirements.
+        """
 
     def publish_policy(
         self, policy: PolicyProfile | Reference[PolicyProfile] | str | os.PathLike[str], *,
@@ -165,8 +175,6 @@ class Store(ABC):
             raise ValueError("algorithm must be non-empty")
 
         if seed is not None:
-            from benchmax.seeding import validate_seed
-
             validate_seed(seed)
 
         if release is not None and not isinstance(release, LibraryRelease):
@@ -179,16 +187,20 @@ class Store(ABC):
             if "seed" in overrides:
                 raise ValueError("use the seed filter separately from training_config")
 
-            expected_training = TrainingSpec.create(
-                game=EntrySpec("selection"), algorithm=algorithm, seed=0,
-                device=overrides.pop("device", "auto"), total_frames=overrides.pop("total_frames", None),
-                algorithm_overrides=overrides,
-            )
+            settings = {"seed": 0, "device": overrides.pop("device", "auto"),
+                        "total_frames": overrides.pop("total_frames", None)}
+
+            @cache
+            def expected_training(game: EntrySpec) -> dict[str, object]:
+                # An automatic backend resolves for each policy's own game, as it did when that policy was trained.
+                spec = TrainingSpec.create(game=game, algorithm=algorithm, algorithm_overrides=overrides, **settings)
+                return _training_configuration(spec)
+
+            expected_training(EntrySpec("selection"))  # Reject an invalid request before reading the catalog.
         elif isinstance(training_config, Mapping):
             raise ValueError("training_config overrides require an algorithm")
 
-        game_configuration = _entry_configuration(_game_document(expected_game)) if expected_game is not None else None
-        training_configuration = _training_configuration(expected_training) if expected_training is not None else None
+        game_configuration = _policy_game_document(expected_game) if expected_game is not None else None
         dimensions = {}
         if seed is not None:
             dimensions["seed"] = str(seed)
@@ -203,13 +215,13 @@ class Store(ABC):
                 raise StorageError("policy catalog metadata does not match its authoritative record")
             recorded = record.training
             if game_configuration is not None:
-                if _entry_configuration(_game_document(recorded.game)) != game_configuration:
+                if _policy_game_document(recorded.game) != game_configuration:
                     continue
             elif game_name is not None and recorded.game.name != game_name:
                 continue
 
-            if training_configuration is not None:
-                if _training_configuration(recorded) != training_configuration:
+            if expected_training is not None:
+                if _training_configuration(recorded) != expected_training(recorded.game):
                     continue
             elif algorithm is not None:
                 name = algorithm.name if isinstance(algorithm, EntrySpec) else algorithm
@@ -236,8 +248,6 @@ class Store(ABC):
         return matches[0].result()
 
     def _load_reference(self, reference: Reference[PolicyProfile], *, expected_game: EntrySpec) -> PolicyProfile:
-        from benchmax.execution.artifacts.policies import load_policy as load_artifact
-
         with self._stored_artifact(reference) as (record, manifest_path):
             self._validation(record, manifest_path).raise_for_errors()
             return load_artifact(str(manifest_path), expected_game=expected_game,
@@ -311,14 +321,13 @@ def _policy_source(policy: PolicyProfile | Reference[PolicyProfile] | str | os.P
 
 
 def _training_configuration(training: TrainingSpec) -> dict[str, object]:
-    document = training.to_document()
-    for key in ("game", "seed"):
-        del document[key]
-    document["algorithm"] = _entry_configuration(document["algorithm"])
+    document = training.to_document(effective=True, exclude_fields=("game", "seed"))
+    algorithm = document["algorithm"]
+    if (algorithm.get("resolved") or {}).get("backend") == "auto":
+        from benchmax.registry import _backend_of, _resolve_algorithm
+
+        backend = _backend_of(training.game.name, training.game.resolved or {})
+        resolved, _ = _resolve_algorithm(training.algorithm.name, training.algorithm.overrides, backend)
+        algorithm["resolved"]["backend"] = _backend_of(training.algorithm.name, resolved.configuration)
+
     return document
-
-
-def _entry_configuration(document: dict[str, object]) -> dict[str, object]:
-    # Explicitly repeating a default override does not change the effective configuration.
-    field = "resolved" if document["resolved"] is not None else "overrides"
-    return {"name": document["name"], field: document[field]}

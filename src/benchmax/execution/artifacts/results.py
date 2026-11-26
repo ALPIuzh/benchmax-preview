@@ -12,6 +12,8 @@ from benchmax.execution.values import value_from_document, value_to_document
 from benchmax.utils.hashing import _is_sha256
 from benchmax.utils.json import JsonObject, JsonValue
 
+RESULT_SCHEMA_VERSION = 1
+
 
 class ResultError(SpecError):
     """A workload result violates its durable JSON contract."""
@@ -58,7 +60,7 @@ class WorkloadResult:
     workload_digest: str
     operation: Literal["training", "evaluation"]
     _payload_json: str
-    schema_version: ClassVar[Literal[1]] = 1
+    schema_version: ClassVar[int] = RESULT_SCHEMA_VERSION
 
     def __init__(self) -> None:
         raise TypeError("use WorkloadResult.training() or WorkloadResult.evaluation()")
@@ -173,7 +175,7 @@ class WorkloadResult:
 
     def to_document(self) -> JsonObject:
         return {
-            "schema_version": self.schema_version,
+            "schema_version": RESULT_SCHEMA_VERSION,
             "kind": self.kind,
             "workload_digest": self.workload_digest,
             **self._payload,
@@ -181,6 +183,8 @@ class WorkloadResult:
 
     @classmethod
     def from_document(cls, document: Mapping[str, Any]) -> Self:
+        if not isinstance(document, Mapping):
+            raise ResultError("result must be an object")
         kind = document.get("kind")
         if kind not in ("training-result", "evaluation-result"):
             raise ResultError(f"unknown result kind {kind!r}")
@@ -192,7 +196,7 @@ class WorkloadResult:
         if not required <= document.keys() or document.keys() - required - optional:
             raise ResultError(f"{operation} result has missing or unknown fields")
 
-        if document["schema_version"] != 1:
+        if type(document["schema_version"]) is not int or document["schema_version"] != RESULT_SCHEMA_VERSION:
             raise ResultError(f"unsupported {operation} result header")
 
         if operation == "training":

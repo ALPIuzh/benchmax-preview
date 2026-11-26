@@ -1,4 +1,4 @@
-"""Configured training functions for BenchMAX games.
+"""Training algorithms for BenchMAX games.
 
 Native algorithms such as CFR remain available from the base installation.
 Neural algorithms load the optional BenchMARL and Torch stack only when
@@ -11,7 +11,7 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 from benchmax.registry import list_available_algorithms as list_available_algorithms
-from benchmax.training.algorithm import Algorithm, TrainingFunction, load_algorithm
+from benchmax.training.algorithm import Algorithm, RegisteredAlgorithm, TrainingFunction, load_algorithm
 
 if TYPE_CHECKING:
     from benchmax.training.aliases import train_ippo as train_ippo
@@ -28,6 +28,7 @@ _SOURCES = {
 
 __all__ = [
     "Algorithm",
+    "RegisteredAlgorithm",
     "TrainingFunction",
     "list_available_algorithms",
     "load_algorithm",

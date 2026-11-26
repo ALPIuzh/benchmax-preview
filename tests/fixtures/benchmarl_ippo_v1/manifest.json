@@ -1,0 +1,283 @@
+{
+  "format": "benchmax.neural-policy.npz",
+  "game": {
+    "name": "rock_paper_scissors",
+    "overrides": {
+      "evaluator": null
+    },
+    "resolved": {
+      "_target_": "benchmax.games.matrix.TwoPlayerZeroSumMatrixGame",
+      "evaluator": null,
+      "max_episode_steps": 1,
+      "name": "rock_paper_scissors",
+      "payoffs": [
+        [
+          0.0,
+          -1.0,
+          1.0
+        ],
+        [
+          1.0,
+          0.0,
+          -1.0
+        ],
+        [
+          -1.0,
+          1.0,
+          0.0
+        ]
+      ]
+    }
+  },
+  "kind": "policy-artifact",
+  "policy_interface": {
+    "players": [
+      {
+        "action_space": [
+          0,
+          1,
+          2
+        ],
+        "observation_space": [
+          1
+        ],
+        "player": 0
+      },
+      {
+        "action_space": [
+          0,
+          1,
+          2
+        ],
+        "observation_space": [
+          1
+        ],
+        "player": 1
+      }
+    ],
+    "state_space": [
+      7
+    ]
+  },
+  "producer": {
+    "provenance": {
+      "packages": {
+        "array-api-compat": "1.16.0",
+        "benchmarl": "1.5.2",
+        "benchmax": "0.1.0",
+        "cyclopts": "4.23.3",
+        "huggingface-hub": "1.33.0",
+        "hydra-core": "1.3.4",
+        "msgspec": "0.21.1",
+        "numpy": "2.5.1",
+        "omegaconf": "2.3.1",
+        "open-spiel": "1.6.15",
+        "packaging": "26.2",
+        "torch": "2.10.0",
+        "torchrl": "0.11.1",
+        "torchvision": "0.25.0"
+      },
+      "python_version": "3.12.7",
+      "source_revision": "5a4c4428c905f3b148d41da26dcf5bf767faa4b1",
+      "working_tree_dirty": true
+    },
+    "release": {
+      "kind": "library-release",
+      "name": "benchmax",
+      "schema_version": 1,
+      "version": "0.1.0"
+    }
+  },
+  "schema_version": 1,
+  "state_values": [
+    {
+      "player": 0,
+      "state_name": "module.0.mlp.params.__batch_size",
+      "type": "torch.Size",
+      "value": []
+    },
+    {
+      "player": 0,
+      "state_name": "module.0.mlp.params.__device",
+      "type": "none",
+      "value": null
+    },
+    {
+      "player": 1,
+      "state_name": "module.0.mlp.params.__batch_size",
+      "type": "torch.Size",
+      "value": []
+    },
+    {
+      "player": 1,
+      "state_name": "module.0.mlp.params.__device",
+      "type": "none",
+      "value": null
+    }
+  ],
+  "tensor_file": "tensors.npz",
+  "tensor_sha256": "eb9ebea2a35bc2044bb35cec36af29d9810f1bc908fd705623536f0cd747e644",
+  "tensors": [
+    {
+      "array": "tensor_0",
+      "dtype": "<f4",
+      "player": 0,
+      "shape": [
+        8,
+        2
+      ],
+      "state_name": "module.0.mlp.params.0.weight"
+    },
+    {
+      "array": "tensor_1",
+      "dtype": "<f4",
+      "player": 0,
+      "shape": [
+        8
+      ],
+      "state_name": "module.0.mlp.params.0.bias"
+    },
+    {
+      "array": "tensor_2",
+      "dtype": "<f4",
+      "player": 0,
+      "shape": [
+        3,
+        8
+      ],
+      "state_name": "module.0.mlp.params.2.weight"
+    },
+    {
+      "array": "tensor_3",
+      "dtype": "<f4",
+      "player": 0,
+      "shape": [
+        3
+      ],
+      "state_name": "module.0.mlp.params.2.bias"
+    },
+    {
+      "array": "tensor_4",
+      "dtype": "<f4",
+      "player": 1,
+      "shape": [
+        8,
+        2
+      ],
+      "state_name": "module.0.mlp.params.0.weight"
+    },
+    {
+      "array": "tensor_5",
+      "dtype": "<f4",
+      "player": 1,
+      "shape": [
+        8
+      ],
+      "state_name": "module.0.mlp.params.0.bias"
+    },
+    {
+      "array": "tensor_6",
+      "dtype": "<f4",
+      "player": 1,
+      "shape": [
+        3,
+        8
+      ],
+      "state_name": "module.0.mlp.params.2.weight"
+    },
+    {
+      "array": "tensor_7",
+      "dtype": "<f4",
+      "player": 1,
+      "shape": [
+        3
+      ],
+      "state_name": "module.0.mlp.params.2.bias"
+    }
+  ],
+  "training": {
+    "algorithm": {
+      "name": "benchmarl.ippo",
+      "overrides": {
+        "backend_params": {
+          "torch": {
+            "cuda_graphs": false,
+            "torch_threads": 1
+          }
+        },
+        "params": {
+          "experiment": {
+            "on_policy_collected_frames_per_batch": 8,
+            "on_policy_minibatch_size": 4,
+            "on_policy_n_envs_per_worker": 2,
+            "on_policy_n_minibatch_iters": 1
+          },
+          "model": {
+            "num_cells": [
+              8
+            ]
+          }
+        }
+      },
+      "resolved": {
+        "_target_": "benchmax.integrations.benchmarl.training.build_training_function",
+        "backend_params": {
+          "torch": {
+            "cuda_graphs": false,
+            "torch_threads": 1
+          }
+        },
+        "name": "ippo",
+        "params": {
+          "experiment": {
+            "on_policy_collected_frames_per_batch": 8,
+            "on_policy_minibatch_size": 4,
+            "on_policy_n_envs_per_worker": 2,
+            "on_policy_n_minibatch_iters": 1
+          },
+          "model": {
+            "num_cells": [
+              8
+            ]
+          }
+        },
+        "provider": "benchmarl"
+      }
+    },
+    "device": "cpu",
+    "game": {
+      "name": "rock_paper_scissors",
+      "overrides": {
+        "evaluator": null
+      },
+      "resolved": {
+        "_target_": "benchmax.games.matrix.TwoPlayerZeroSumMatrixGame",
+        "evaluator": null,
+        "max_episode_steps": 1,
+        "name": "rock_paper_scissors",
+        "payoffs": [
+          [
+            0.0,
+            -1.0,
+            1.0
+          ],
+          [
+            1.0,
+            0.0,
+            -1.0
+          ],
+          [
+            -1.0,
+            1.0,
+            0.0
+          ]
+        ]
+      }
+    },
+    "kind": "training",
+    "schema_version": 1,
+    "seed": 7,
+    "seed_scheme": "benchmax-sha256-v1",
+    "total_frames": 8
+  }
+}

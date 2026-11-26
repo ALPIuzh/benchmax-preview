@@ -89,7 +89,7 @@ def test_synchronous_training_publishes_a_reusable_caller_owned_artifact(tmp_pat
     game = load_game("rock_paper_scissors", evaluator=None)
     output = tmp_path / "training.json"
     settings = tiny_training_params()
-    algorithm = load_algorithm("mappo", total_frames=8, device="cpu", verbose=False, params=settings)
+    algorithm = load_algorithm("mappo", game=game, total_frames=8, device="cpu", verbose=False, params=settings)
     with pytest.warns(UserWarning, match="no evaluator is configured"):
         profile = train(game, algorithm, seed=7, output=output)
 

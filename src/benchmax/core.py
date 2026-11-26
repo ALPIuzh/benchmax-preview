@@ -5,25 +5,33 @@ from __future__ import annotations
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Hashable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, Self, overload
+from typing import TYPE_CHECKING, Any, Literal, Self, TypeVar, overload
 
+import numpy as np
+
+from benchmax.execution.jobs.policy_inputs import resolve_policy, validate_evaluation_input
+from benchmax.execution.jobs.reference import Reference
 from benchmax.execution.jobs.submission import evaluation_job
 from benchmax.execution.operation import executable
+from benchmax.providers import get_backend
 from benchmax.types import (
     Action,
     ActionSpace,
     Info,
+    LegalActionMasks,
     Observation,
     Observations,
     ObservationSpace,
     Player,
+    PlayerMasks,
     Rewards,
 )
 
-if TYPE_CHECKING:
-    import numpy as np
+_Stream = TypeVar("_Stream")
 
+if TYPE_CHECKING:
     from benchmax.evaluation import Evaluator
     from benchmax.execution.jobs.job import Job
     from benchmax.execution.jobs.policy_inputs import PolicyInput
@@ -33,27 +41,38 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class TimeStep:
-    """Snapshot of one environment decision point.
+    """Snapshot of a batch of environment decision points.
 
-    ``observations`` and ``legal_actions`` contain exactly the players in
-    ``players_to_act``, and every acting player has at least one legal action.
-    ``rewards`` contains exactly every player declared by the game and reports
-    the immediate rewards from the transition that produced this snapshot.
-    ``terminated`` and ``truncated`` are global episode flags, and ``info`` is
-    one global dictionary.
-
-    When either episode flag is true, ``observations``, ``legal_actions``, and
-    ``players_to_act`` are empty. Chance events are resolved internally before
-    a time step is returned.
+    Every field has a leading batch axis, even when the environment's
+    ``batch_size`` is one. ``observations[player]`` has shape ``(B, *shape)``,
+    ``rewards[player]`` and ``players_to_act[player]`` have shape ``(B,)``, and
+    ``legal_action_masks[player]`` has shape ``(B, A)``. Inactive observation
+    rows are zero and inactive legal-action rows are false. ``info`` maps metadata
+    names to arrays whose first axis is the batch, so ``info[name][row]`` reads
+    one row. It is ``{}`` when the environment has no extra metadata.
+    Numerical fields may be native arrays; host environment adapters return NumPy arrays.
+    At truncation, native timesteps keep the active-player fields for bootstrapping.
     """
 
+    #: Batched observations for each player.
     observations: Observations
+    #: Batched rewards for each player.
     rewards: Rewards
-    players_to_act: tuple[Player, ...]
-    legal_actions: dict[Player, tuple[Action, ...]]
-    terminated: bool
-    truncated: bool
+    #: Boolean masks identifying which players act in each environment row.
+    players_to_act: PlayerMasks
+    #: Boolean masks identifying each player's legal actions.
+    legal_action_masks: LegalActionMasks
+    #: Boolean mask of environment rows that reached a terminal state.
+    terminated: np.ndarray
+    #: Boolean mask of environment rows stopped at a rollout limit.
+    truncated: np.ndarray
+    #: Additional batched environment metadata.
     info: Info
+
+    @property
+    def batch_size(self) -> int:
+        """Number of environment rows in this snapshot."""
+        return len(self.terminated)
 
 
 class Game(ABC):
@@ -76,7 +95,7 @@ class Game(ABC):
         observation_spaces: Observation shape for every player.
         action_spaces: Full action space for every player. The actions legal at
             a particular decision point are provided by
-            :attr:`TimeStep.legal_actions`.
+            :attr:`TimeStep.legal_action_masks`.
         state_space: Optional shape of the global training state used by
             centralized critics. Policies never receive this state.
         max_episode_steps: Upper bound on episode length, used to bound training
@@ -91,7 +110,8 @@ class Game(ABC):
         provenance: Which library implements the game dynamics. ``"benchmax"``
             for games written here, and providers override it.
         evaluator: The composed evaluator, or ``None`` when this game is not
-            currently evaluable. Evaluators are independent of the dynamics
+            currently evaluable. May also be a mapping of labels to evaluators.
+            Evaluators are independent of the dynamics
             and do not contribute to the game's identity.
     """
 
@@ -101,7 +121,7 @@ class Game(ABC):
         self, *, name: str, players: tuple[Player, ...], observation_spaces: Mapping[Player, ObservationSpace],
         action_spaces: Mapping[Player, ActionSpace], is_fully_observable: bool, is_simultaneous: bool,
         state_space: ObservationSpace | None = None, max_episode_steps: int = 1000, discount: float | None = None,
-        description: str = "", evaluator: Evaluator[Self] | None = None
+        description: str = "", evaluator: Evaluator[Self] | Mapping[str, Evaluator] | None = None
     ) -> None:
         self.name = name
         self.players = players
@@ -123,13 +143,49 @@ class Game(ABC):
         self.description = description
         self.evaluator = evaluator
 
-    @abstractmethod
-    def new_env(self) -> GameInstance:
-        """Create a new, independent environment for this game.
+    @property
+    def backend(self) -> str:
+        """Native backend declared by the game's provider, independent of the device and environment output format."""
+        return get_backend(self.provenance)
 
-        The returned instance does not share mutable episode state with other
-        instances. It must be initialized with :meth:`GameInstance.reset`
-        before :meth:`GameInstance.step` is called.
+    def reset_native(self, keys):
+        """Reset a batch of games from random keys and return ``(state, TimeStep)``.
+
+        Games may implement this pure function for compiled training. Nothing is
+        copied to the host. The state is an opaque pytree whose array leaves all
+        have a leading batch dimension. Timesteps use the declared player keys and
+        an empty ``info``. Truncated rows keep their final observations, active
+        players and legal actions for bootstrapping, and must be reset before the
+        next step. Terminated rows are inactive.
+        """
+        raise NotImplementedError(f"{self.name} does not implement native reset/step; use a host-compatible trainer")
+
+    def step_native(self, state, actions, keys, active):
+        """Advance a batch of games by one pure transition and return ``(state, TimeStep)``.
+
+        ``actions`` maps each declared player to action-column indices. Only rows
+        where ``active`` is true advance. The others keep their state and get zero
+        rewards. The caller supplies the random keys and resets finished episodes,
+        so terminal observations come back unchanged. See :meth:`reset_native`
+        for the state layout.
+        """
+        raise NotImplementedError(f"{self.name} does not implement native reset/step; use a host-compatible trainer")
+
+    def state_native(self, state):
+        """Return centralized critic inputs for a batch of native states, without copying to the host.
+
+        Optional, like :meth:`GameInstance.state`. Actors never see these inputs.
+        At truncation, the values describe the final state before the reset.
+        """
+        raise NotImplementedError(f"{self.name} does not expose native centralized state for MAPPO")
+
+    @abstractmethod
+    def new_env(self, batch_size: int = 1) -> GameInstance:
+        """Create a new batched environment for this game.
+
+        The returned instance owns ``batch_size`` independent episode rows and
+        does not share mutable state with other instances. A batch axis is
+        always present, including when ``batch_size`` is one.
         """
 
         raise NotImplementedError
@@ -204,31 +260,35 @@ class Game(ABC):
 
     @overload
     def evaluate(
-        self, policy_profile: PolicyInput, *, evaluator: str | None = None, submit: Literal[False] = False,
+        self, policy_profile: PolicyInput, *, evaluator: str | Mapping[str, Any] | None = None, submit: Literal[False] = False,
+        evaluators: Mapping[str, Any] | None = None, max_workers: int = 1,
         target: None = None, output: str | os.PathLike[str] | None = None
     ) -> dict[str, Any]: ...
 
     @overload
     def evaluate(
         self, policy_profile: PolicyInput, *, evaluator: Evaluator, submit: Literal[False] = False, target: None = None,
-        output: None = None
+        evaluators: Mapping[str, Any] | None = None, max_workers: int = 1, output: None = None
     ) -> dict[str, Any]: ...
 
     @overload
     def evaluate(
-        self, policy_profile: PolicyInput, *, evaluator: str | None = None, submit: Literal[True],
+        self, policy_profile: PolicyInput, *, evaluator: str | Mapping[str, Any] | None = None, submit: Literal[True],
+        evaluators: Mapping[str, Any] | None = None, max_workers: int = 1,
         target: str | Target | None = None, output: str | os.PathLike[str] | None = None
     ) -> Job[dict[str, Any]]: ...
 
     @overload
     def evaluate(
-        self, policy_profile: PolicyInput, *, evaluator: Evaluator | str | None = None, submit: bool,
+        self, policy_profile: PolicyInput, *, evaluator: Evaluator | str | Mapping[str, Any] | None = None, submit: bool,
+        evaluators: Mapping[str, Any] | None = None, max_workers: int = 1,
         target: str | Target | None = None, output: str | os.PathLike[str] | None = None
     ) -> dict[str, Any] | Job[dict[str, Any]]: ...
 
     @executable(job=evaluation_job)
     def evaluate(
-        self, policy_profile: PolicyInput, *, evaluator: Evaluator | str | None = None,
+        self, policy_profile: PolicyInput, *, evaluator: Evaluator | str | Mapping[str, Any] | None = None,
+        evaluators: Mapping[str, Any] | None = None, max_workers: int = 1,
         output: str | os.PathLike[str] | None = None
     ) -> dict[str, Any]:
         """Evaluate one fixed strategy profile with shared equilibrium metrics.
@@ -250,41 +310,57 @@ class Game(ABC):
                 A safe policy artifact path is loaded before synchronous
                 evaluation or pinned into a submitted job. A policy Reference
                 resolves synchronously or records an explicit job dependency.
-            evaluator: Registered evaluator name, or an evaluator object for a
-                synchronous call without durable output. Either form overrides
-                the game's configured default without modifying the game. A
-                registered name is portable and can therefore be submitted.
+            evaluator: Registered name, configuration with a ``name`` and
+                constructor settings, or an instance with ``submit=False``
+                and no ``output``. Overrides the game's default for this call.
+            evaluators: Mapping of labels to the same evaluator selections.
+                Each runs once and returns all its metrics under its label.
+                Mutually exclusive with ``evaluator``. Submitted jobs and
+                durable output use registered names or configurations.
+            max_workers: Maximum concurrent evaluations, default 1. Larger
+                values use threads sharing the game and policy; these and the
+                evaluators must support concurrent calls and independent RNGs.
+                This does not allocate devices or isolate GPU memory. Failures
+                propagate with the evaluation label; running calls finish before
+                returning. Results retain the mapping's declaration order.
             submit: True creates a job, and False runs synchronously.
             target: Execution target to submit to immediately in job mode.
             output: Optional durable evaluation result. In job mode this is
                 the target's primary output path.
 
         Returns:
-            A global metrics dictionary, or a job with ``submit=True``.
+            Metrics (flat for one evaluator, grouped by label for ``evaluators``),
+            or a job with ``submit=True``.
         """
 
-        from benchmax.execution.jobs.policy_inputs import resolve_policy, validate_evaluation_input
+        # Evaluator backends depend on Game.
+        from benchmax.evaluation._base import evaluate_many, resolve_evaluator, validate_evaluations
 
-        evaluator_name = validate_evaluation_input(policy_profile, evaluator=evaluator, portable=output is not None)
+        lease = policy_profile.pin() if isinstance(policy_profile, Reference) else nullcontext()
+        with lease:
+            selection = validate_evaluation_input(policy_profile, evaluator=evaluator, evaluators=evaluators,
+                                                  max_workers=max_workers, portable=output is not None)
+            profile = resolve_policy(policy_profile, game=self)
 
-        if evaluator_name is not None:
-            from benchmax.registry import _EVALUATORS
+            named = evaluators
+            if named is None and evaluator is None and isinstance(self.evaluator, Mapping):
+                named = self.evaluator
+                validate_evaluations(None, named, max_workers)
+            if named is not None:
+                evaluate = lambda: evaluate_many(self, profile, named, max_workers)
+            else:
+                selected = resolve_evaluator(evaluator) if evaluator is not None else self.evaluator
+                if selected is None:
+                    raise NotImplementedError(f"{self.name!r} is playable but has no evaluator configured")
+                evaluate = lambda: selected.evaluate(self, profile)
 
-            selected_evaluator = _EVALUATORS.load(evaluator_name)
-        else:
-            selected_evaluator = evaluator if evaluator is not None else self.evaluator
+            if output is not None:
+                # Durable execution imports the game registry, which depends on Game.
+                from benchmax.execution.jobs.synchronous import evaluate_and_save
 
-        profile = resolve_policy(policy_profile, game=self)
-
-        if selected_evaluator is None:
-            raise NotImplementedError(f"{self.name!r} is playable but has no evaluator configured")
-
-        if output is not None:
-            from benchmax.execution.jobs.synchronous import evaluate_and_save
-
-            return evaluate_and_save(self, profile, output, evaluator=selected_evaluator, evaluator_name=evaluator_name)
-
-        return selected_evaluator.evaluate(self, profile)
+                return evaluate_and_save(self, profile, output, evaluate=evaluate, evaluator_name=selection,
+                                         evaluators=evaluators, max_workers=max_workers)
+            return evaluate()
 
 
 def _validate_joint_actions(actions: Mapping[Player, Action], legal: Mapping[Player, Collection[Action]]) -> None:
@@ -300,40 +376,98 @@ def _validate_joint_actions(actions: Mapping[Player, Action], legal: Mapping[Pla
 
 
 class GameInstance(ABC):
-    """Mutable environment for running independent episodes of a game.
+    """Mutable environment for a fixed batch of independent episodes.
 
-    An instance holds at most one active episode and can be reused by calling
-    :meth:`reset`, which starts a new episode independent of the previous one.
-    A newly created instance is not ready for :meth:`step` until it has been
-    reset.
-
-    :meth:`reset` and :meth:`step` each return one :class:`TimeStep` containing
-    everything needed to choose the next actions. Chance events are resolved
-    internally by the environment and are never exposed as players that
-    require actions.
+    ``reset`` and ``step`` accept an optional boolean row mask. This gives
+    collectors partial reset/step support without requiring a second vector
+    environment wrapper. Chance events remain internal to each row.
 
     Attributes:
         game: The episode-independent game definition for this environment.
+        batch_size: Number of independent episode rows.
     """
 
-    def __init__(self, game: Game) -> None:
-        self.game = game
+    def __init__(self, game: Game, batch_size: int = 1) -> None:
+        if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size < 1:
+            raise ValueError("batch_size must be a positive integer")
 
-    def state(self) -> Observation:
-        """Return the current global state for centralized training.
+        self.game = game
+        self.batch_size = batch_size
+
+    def close(self) -> None:
+        """Release resources owned by this environment."""
+
+    def state(self) -> np.ndarray:
+        """Return the current batch of global states for centralized training.
 
         Exposes a privileged, global view of the current environment
         for centralized-critic algorithms such as MAPPO. The state may contain
         privileged information and must never be supplied to an actor/policy.
 
         Returns:
-            A global observation of the current environment state.
+            An array of shape ``(B, *game.state_space)``.
         """
         raise NotImplementedError(f"{self.game.name!r} does not expose global state")
 
+    def _row_mask(self, mask: np.ndarray | None) -> np.ndarray:
+        """Normalize an optional row mask for concrete implementations."""
+        if mask is None:
+            return np.ones(self.batch_size, dtype=bool)
+
+        rows = np.asarray(mask, dtype=bool)
+        if rows.shape != (self.batch_size,):
+            raise ValueError(f"mask must have shape {(self.batch_size,)!r}; got {rows.shape!r}")
+
+        return rows
+
+    def _action_batches(self, actions: Mapping[Player, np.ndarray]) -> dict[Player, np.ndarray]:
+        """Validate the shared shape/type contract for batched actions."""
+        expected = set(self.game.players)
+        if set(actions) != expected:
+            raise ValueError(f"actions must contain exactly players {expected!r}")
+
+        normalized = {}
+
+        for player, values in actions.items():
+            values = np.asarray(values)
+            if values.shape != (self.batch_size,):
+                raise ValueError(f"actions[{player}] must have shape {(self.batch_size,)!r}; got {values.shape!r}")
+
+            if not np.issubdtype(values.dtype, np.integer):
+                raise TypeError(f"actions[{player}] must contain integers")
+
+            normalized[player] = values.astype(int, copy=False)
+
+        return normalized
+
+    @staticmethod
+    def _reseed_streams(
+        current: tuple[_Stream, ...] | None, streams: tuple[_Stream, ...], rows: np.ndarray
+    ) -> tuple[_Stream, ...]:
+        """Replace selected random streams, initializing all streams on the first reset."""
+        if current is None:
+            return streams
+
+        return tuple(new if selected else old for old, new, selected in zip(current, streams, rows, strict=True))
+
+    def _simultaneous_masks(self, active: np.ndarray) -> tuple[PlayerMasks, LegalActionMasks]:
+        """Let every player act with every action legal in the active rows."""
+        players = {player: active.copy() for player in self.game.players}
+        actions = {
+            player: np.broadcast_to(active[:, None], (self.batch_size, len(self.game.action_spaces[player]))).copy()
+            for player in self.game.players
+        }
+        return players, actions
+
+    def _zero_rewards(self) -> Rewards:
+        """Return a zero reward column for every player the game declares."""
+        return {player: np.zeros(self.batch_size, dtype=float) for player in self.game.players}
+
     @abstractmethod
-    def reset(self, seed: int | None = None) -> TimeStep:
-        """Start a new, independent episode and return its first time step.
+    def reset(
+        self, seed: int | Sequence[int] | np.ndarray | None = None, *, mask: np.ndarray | None = None
+    ) -> TimeStep:
+        """Reset selected rows and return the current batched snapshot.
 
         Any current or completed episode state is discarded. ``seed``, when
         provided, controls the environment's randomness for the new episode,
@@ -344,9 +478,13 @@ class GameInstance(ABC):
         both episode flags are false, and ``info`` is empty.
 
         Args:
-            seed: Optional seed for environment randomness. Environments that
-                own a random stream require a seed on their first reset,
-                and omitting it on later resets continues that stream.
+            seed: One seed for the whole batch, or a sequence of ``batch_size`` seeds,
+                one per row. A row seeded with ``s`` behaves like a one-row environment
+                seeded with ``s``, whatever its position. Random environments need a seed
+                on their first reset, and later resets without one continue the same
+                streams. With ``mask``, only the selected rows are reseeded.
+            mask: Optional shape-``(B,)`` boolean array selecting rows. All rows
+                are reset when omitted.
 
         Returns:
             A snapshot of the initial decision point.
@@ -355,20 +493,20 @@ class GameInstance(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def step(self, actions: Mapping[Player, Action]) -> TimeStep:
-        """Advance the active episode by one environment step.
+    def step(self, actions: Mapping[Player, np.ndarray], *, mask: np.ndarray | None = None) -> TimeStep:
+        """Advance selected rows by one environment step.
 
-        ``actions`` must contain exactly one legal action for every player in
-        the preceding :class:`TimeStep`'s ``players_to_act``, with no missing or
-        additional player keys. The environment resolves any subsequent chance
-        events internally before it returns.
+        ``actions`` contains one shape-``(B,)`` action array for every player.
+        Values belonging to rows where that player does not act are ignored.
+        The environment resolves subsequent chance events internally.
 
         The returned rewards are the immediate rewards from this transition.
         Its observations, acting players, and legal actions describe the next
         decision point.
 
         Args:
-            actions: One action for each and only the players currently acting.
+            actions: One batched action array per player.
+            mask: Optional shape-``(B,)`` boolean array selecting rows.
 
         Returns:
             A snapshot of the resulting decision point.
@@ -393,7 +531,7 @@ class GameTreeNode(ABC):
     """
 
     @abstractmethod
-    def returns(self) -> Rewards | None:
+    def returns(self) -> dict[Player, float] | None:
         """Return terminal utilities, or ``None`` before termination."""
 
         raise NotImplementedError

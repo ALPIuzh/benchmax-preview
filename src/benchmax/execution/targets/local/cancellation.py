@@ -9,8 +9,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-from benchmax.execution.targets.local.service import JobHandle, _finish_cancelled, _process_identity
-from benchmax.execution.targets.service import _TERMINAL_STATES, JobError, _now, _read_json, _state_lock
+from benchmax.execution.targets.local.service import JobHandle, _process_identity
+
+from benchmax.execution.targets.service import (  # isort: skip
+    _TERMINAL_STATES, JobError, _finish_cancelled, _now, _read_json, _state_lock
+)
 from benchmax.utils.files import _exclusive_file_lock
 from benchmax.utils.json import write_document
 
@@ -96,4 +99,4 @@ def cancel_local_job(handle: JobHandle) -> None:
             with _state_lock(run):
                 state = _read_json(run / "state.json")
                 if state["state"] not in _TERMINAL_STATES:
-                    _finish_cancelled(run, handle._runs, _read_json(run / "job.json"))
+                    _finish_cancelled(run, _read_json(run / "job.json"))

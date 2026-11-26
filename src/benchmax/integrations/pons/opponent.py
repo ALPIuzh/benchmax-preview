@@ -83,10 +83,10 @@ class _PonsSession(OpponentSession):
             self._stderr.close()
             raise
 
-    def act(self, envs: Sequence[GameInstance], rngs: Sequence[Random]) -> list[Action]:
+    def act(self, env: GameInstance, rows: Sequence[int], rngs: Sequence[Random]) -> list[Action]:
         moves = []
-        for env, rng in zip(envs, rngs, strict=True):
-            position = "".join(str(column + 1) for column in env.spiel_state().history())
+        for row, rng in zip(rows, rngs, strict=True):
+            position = "".join(str(column + 1) for column in env.spiel_state(row).history())
             scores = self._solve(position)
             best = max(score for score in scores if score is not None)
             moves.append(rng.choice([column for column, score in enumerate(scores) if score == best]))

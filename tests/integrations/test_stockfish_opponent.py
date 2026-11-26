@@ -8,6 +8,7 @@ import threading
 from random import Random
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 pytest.importorskip("chess")
@@ -38,12 +39,14 @@ class FakeEngine:
         self.loop.close()
 
 
-def environment(moves=()):
-    env = OpenSpielGame(spiel_name="chess").new_env()
+def environment(moves=(), *, batch_size=1, row=0):
+    env = OpenSpielGame(spiel_name="chess").new_env(batch_size)
     env.reset(seed=3)
     for move in moves:
-        state = env.spiel_state()
-        env.step({state.current_player(): state.parse_move_to_action(move)})
+        state = env.spiel_state(row)
+        actions = {player: np.zeros(batch_size, dtype=int) for player in env.game.players}
+        actions[state.current_player()][row] = state.parse_move_to_action(move)
+        env.step(actions, mask=np.arange(batch_size) == row)
     return env
 
 
@@ -66,12 +69,13 @@ def test_explicit_missing_executable(tmp_path):
 
 
 def test_history_budget_and_independent_searches():
-    env = environment(("g1f3", "g8f6", "f3g1", "f6g8"))
+    env = environment(("g1f3", "g8f6", "f3g1", "f6g8"), batch_size=2, row=1)
     engine = FakeEngine()
     session = _StockfishSession(engine, 123)
-    actions = session.act([env, env], [Random(1), Random(2)])
+    actions = session.act(env, [1, 0], [Random(1), Random(2)])
     assert actions == [env.spiel_state().parse_move_to_action("e2e4")] * 2
     assert len(engine.calls[0][0].move_stack) == 4
+    assert len(engine.calls[1][0].move_stack) == 0
     assert engine.calls[0][0].is_repetition(2)
     assert engine.calls[0][1].nodes == 123
     assert engine.calls[0][2] is not engine.calls[1][2]
@@ -86,7 +90,7 @@ def test_invalid_engine_move(move):
     session = _StockfishSession(FakeEngine(move), 10)
     try:
         with pytest.raises(RuntimeError, match="no legal move"):
-            session.act([environment()], [Random(0)])
+            session.act(environment(), [0], [Random(0)])
     finally:
         session.close()
 
@@ -115,7 +119,7 @@ def test_real_engine_reproducible_and_legal():
     session = StockfishOpponent(executable=executable, nodes=100).open(game)
     try:
         env = environment()
-        first, second = session.act([env, env], [Random(0), Random(1)])
+        first, second = session.act(env, [0, 0], [Random(0), Random(1)])
         assert first == second
         assert first in env.spiel_state().legal_actions()
     finally:
@@ -132,7 +136,7 @@ def test_node_only_search_has_response_timeout():
     session = _StockfishSession(engine, 10, timeout=0.01)
     try:
         with pytest.raises(TimeoutError):
-            session.act([environment()], [Random(0)])
+            session.act(environment(), [0], [Random(0)])
     finally:
         session.close()
 
@@ -141,7 +145,7 @@ def test_castling_conversion():
     env = environment(("e2e4", "e7e5", "g1f3", "b8c6", "f1e2", "g8f6"))
     session = _StockfishSession(FakeEngine("e1g1"), 10)
     try:
-        action, = session.act([env], [Random(0)])
+        action, = session.act(env, [0], [Random(0)])
         assert action == env.spiel_state().parse_move_to_action("e1g1")
     finally:
         session.close()
@@ -203,7 +207,7 @@ def test_real_engine_accepts_elo():
     session = StockfishOpponent(executable=executable, nodes=100, elo=1800).open(OpenSpielGame(spiel_name="chess"))
     try:
         env = environment()
-        action, = session.act([env], [Random(0)])
+        action, = session.act(env, [0], [Random(0)])
         assert action in env.spiel_state().legal_actions()
         assert "elo=1800" in session.name
     finally:

@@ -8,6 +8,7 @@ from collections.abc import Callable
 from typing import Annotated, Any, TypeAlias, overload
 
 import msgspec
+import numpy as np
 
 _MAX_DEPTH = 64
 
@@ -96,15 +97,23 @@ def _marshal(value: object, context: tuple[str, PolicyRefHook], depth: int) -> W
         raise TypeError(f"{location} is nested too deeply")
 
     location, policy_reference = context
+    if isinstance(value, (np.integer, np.floating, np.bool_)):
+        value = value.item()
 
     match value:
-        case None | bool() | int() | str():
-            return value
+        case None:
+            return None
+        case bool():
+            return bool(value)
+        case int():
+            return int(value)
+        case str():
+            return str(value)
         case float():
             if not math.isfinite(value):
                 raise TypeError(f"{location} contains a non-finite float")
 
-            return value
+            return float(value)
         case PolicyEndpoint() | WireList() | WireTuple() | WireMap():
             raise TypeError(f"{location} contains an internal wire value")
 

@@ -41,6 +41,7 @@ class JobProgress:
     warnings: tuple[str, ...] = ()
 
     def to_document(self) -> dict[str, Any]:
+        """Return the progress as a JSON-compatible document."""
         value = asdict(self)
         value["dependencies"] = [item.to_document() for item in self.dependencies]
         value["warnings"] = list(self.warnings)
@@ -48,6 +49,7 @@ class JobProgress:
 
     @classmethod
     def from_document(cls, document: dict[str, Any]) -> JobProgress:
+        """Restore progress from the document that :meth:`to_document` wrote."""
         fields = dict(document)
         fields["dependencies"] = tuple(cls.from_document(item) for item in fields.get("dependencies", ()))
         fields["warnings"] = tuple(fields.get("warnings", ()))
@@ -55,6 +57,7 @@ class JobProgress:
 
     @property
     def fraction(self) -> float | None:
+        """Completed share of the work between 0 and 1, or None when the job reports no total."""
         if self.completed is None or not self.total:
             return None
 
@@ -120,7 +123,8 @@ class JobProgress:
     def _repr_html_(self) -> str:
         """Render the snapshot as HTML for Jupyter."""
         footer = f'<div style="font-size:0.85em;opacity:0.75">Checked: {escape(self.checked_at)}</div>'
-        return ('<div style="border:1px solid #888;border-radius:8px;padding:12px 16px;max-width:800px">'
+        return ('<div class="benchmax-progress" '
+                'style="border:1px solid #888;border-radius:8px;padding:12px 16px;max-width:800px">'
                 + self._html() + footer + "</div>")
 
 

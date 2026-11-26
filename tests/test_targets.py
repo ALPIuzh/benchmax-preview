@@ -32,6 +32,12 @@ def profiles(tmp_path, monkeypatch):
     monkeypatch.setattr(registry, "_REGISTERED", {})
 
 
+def test_empty_xdg_config_home_uses_home_directory(monkeypatch):
+    monkeypatch.delenv("BENCHMAX_TARGETS")
+    monkeypatch.setenv("XDG_CONFIG_HOME", "")
+    assert registry._profile_path() == Path.home() / ".config" / "benchmax" / "targets.json"
+
+
 @pytest.mark.parametrize("kind", ["local", "slurm"])
 def test_registration_is_passive_and_persistent(tmp_path, monkeypatch, kind):
     def unexpected(*args, **kwargs):
@@ -144,8 +150,7 @@ def test_object_name_and_shortcut_share_one_binding(tmp_path, monkeypatch):
     monkeypatch.setattr(LocalTarget, "service", lambda self: service)
     target = LocalTarget(tmp_path / "runs").register("team")
     game = load_game("rock_paper_scissors")
-    policy = tmp_path / "policy.json"
-    policy.write_text("{}")
+    policy = train(game, "cfr", iterations=1, seed=7).save(tmp_path / "policy").path
     job = game.evaluate(policy, submit=True, target=target)
     assert job.run("team") is job
     assert job.run(load_target("team")) is job

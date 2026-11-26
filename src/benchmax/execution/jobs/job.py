@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, Self, TypeVar, cast
 
-from benchmax.execution.artifacts.results import WorkloadResult, result_from_document
+from benchmax.execution.artifacts.results import WorkloadResult, _metrics_value, result_from_document
 from benchmax.execution.jobs import outputs
+from benchmax.execution.jobs.progress import JobProgress, unsubmitted_progress
 from benchmax.execution.jobs.reference import Reference
-from benchmax.execution.specs import _SCHEMA_VERSION, WorkloadSpec
+from benchmax.execution.specs import _SCHEMA_VERSION, WorkloadSpec, workload_from_document
 from benchmax.execution.targets.base import Target
 from benchmax.execution.targets.registry import load_target
 from benchmax.execution.targets.service import (
@@ -26,7 +29,6 @@ from benchmax.execution.targets.service import (
 
 if TYPE_CHECKING:
     from benchmax.execution.audit.resources import AuditReport
-    from benchmax.execution.jobs.progress import JobProgress
 
 ResultT = TypeVar("ResultT")
 WorkloadFactory = Callable[[], WorkloadSpec]
@@ -64,6 +66,9 @@ class Job(Generic[ResultT]):
         job._cancel_requested = False
         job._prepare_lock = threading.Lock()
         job._run_lock = threading.Lock()
+        job._training_callback = None
+        job._callback_thread = None
+        job._callback_error = None
         return job
 
     def _prepare(self) -> WorkloadSpec:
@@ -114,8 +119,6 @@ class Job(Generic[ResultT]):
         completion. The returned snapshot is passive, so call again to refresh.
         An unsubmitted job is described locally without querying dependencies.
         """
-        from benchmax.execution.jobs.progress import JobProgress, unsubmitted_progress
-
         if self._submission_error is not None:
             return JobProgress(self.id, self._prepare().kind, "submission_unknown", "unknown", _now(),
                                reason=str(self._submission_error))
@@ -163,6 +166,15 @@ class Job(Generic[ResultT]):
                 raise
 
             self._target = destination
+            if self._training_callback is not None:
+                def dispatch():
+                    try:
+                        self.watch_training(self._training_callback)
+                    except Exception as error:  # noqa: BLE001 - propagate callback errors to result()
+                        self._callback_error = error
+
+                self._callback_thread = threading.Thread(target=dispatch, daemon=True)
+                self._callback_thread.start()
 
         return self
 
@@ -170,7 +182,9 @@ class Job(Generic[ResultT]):
         if self._handle is None:
             raise JobError("job has not been run")
 
-        return result_from_document(self._handle.result(timeout))
+        result = result_from_document(self._handle.result(timeout))
+        self._finish_training_callbacks()
+        return result
 
     def result(self, timeout: float | None = None, *, path: str | os.PathLike[str] | None = None) -> ResultT:
         """Wait and return the natural value, optionally retaining files locally.
@@ -191,6 +205,7 @@ class Job(Generic[ResultT]):
 
         destination = outputs._result_path(path)
         result = result_from_document(await self._handle.result_async(timeout))
+        await asyncio.to_thread(self._finish_training_callbacks)
         value = await asyncio.to_thread(outputs.load_result, result, self._prepare(),
                                         handle=self._handle, path=destination)
         return cast(ResultT, value)
@@ -219,6 +234,70 @@ class Job(Generic[ResultT]):
         job._target = destination
         return job
 
+    def _finish_training_callbacks(self):
+        if self._callback_thread is not None and self._callback_thread is not threading.current_thread():
+            self._callback_thread.join()
+        if self._callback_error is not None:
+            raise RuntimeError("training callback failed; the training job state is unchanged") from self._callback_error
+
+    def watch_training(self, training_callback, *, after=0, follow=True, poll_seconds=None):
+        """Pass each training record to ``training_callback``, with its policy when still available.
+
+        Returns a cursor to resume from. With finite retention, old snapshots are
+        deleted automatically. With ``keep_checkpoints=math.inf``, call
+        ``policy_reference.release()`` once a snapshot has been handled.
+        """
+        from benchmax.execution.jobs.checkpoints import (
+            _RECORD_PAGE_SIZE,
+            CheckpointExpiredError,
+            checkpoint_reference,
+        )
+
+        if not callable(training_callback):
+            raise TypeError("training_callback must be callable")
+
+        if self._handle is None:
+            raise JobError("submit the job before watching checkpoints")
+
+        if poll_seconds is None:
+            poll_seconds = getattr(self._target, "poll_seconds", 0.2)
+
+        if type(after) is not int or after < 0 or poll_seconds <= 0:
+            raise ValueError("after must be a nonnegative integer and poll_seconds must be positive")
+
+        while True:
+            terminal = self.state in _TERMINAL_STATES
+            records = self.training_records(after=after)
+            for record in records:
+                with contextlib.ExitStack() as resources:
+                    reference = None
+                    if record["available"]:
+                        reference = checkpoint_reference(record["checkpoint"], job=self)
+                        try:
+                            resources.enter_context(reference.pin())
+                        except CheckpointExpiredError:
+                            reference = None
+                    training_callback(reference, record["evaluation_results"], record["metadata"])
+                after = record["id"]
+            if (terminal or not follow) and len(records) < _RECORD_PAGE_SIZE:
+                return after
+            if not records:
+                time.sleep(poll_seconds)
+
+    async def watch_training_async(self, training_callback, *, after=0, follow=True, poll_seconds=None):
+        """Like :meth:`watch_training`, but without blocking the event loop. Callbacks run in a worker thread."""
+        return await asyncio.to_thread(self.watch_training, training_callback, after=after,
+                                       follow=follow, poll_seconds=poll_seconds)
+
+    def training_records(self, *, after=0):
+        """Return the durable metric and metadata records, including those whose snapshot was deleted."""
+        if self._handle is None:
+            raise JobError("submit the job before reading training records")
+        records = self._handle.checkpoints("list", after=after)["records"]
+        for record in records:
+            record["evaluation_results"] = _metrics_value(record["evaluation_results"])
+        return records
+
     def reference(self) -> Reference[ResultT]:
         """Describe this submitted job's future output without waiting for it."""
 
@@ -233,6 +312,13 @@ class Job(Generic[ResultT]):
     def to_document(self) -> dict[str, Any]:
         """Inspect the workload and explicit references."""
         return self._prepare().to_document()
+
+    @property
+    def config(self) -> dict[str, Any]:
+        """Fetch the target's resolved configuration, or the submitted request until it is available."""
+        fetch = getattr(self._handle, "resolved_workload", None)
+        resolved = fetch() if fetch is not None else None
+        return workload_from_document(resolved).to_document() if resolved is not None else self.to_document()
 
     def cancel(self) -> None:
         """Cancel this exact job. Unsubmitted and terminal jobs are no-ops.

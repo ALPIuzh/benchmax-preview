@@ -84,11 +84,21 @@ def _visible_accelerators() -> list[str]:
 
 
 def _machine() -> dict[str, Any]:
+    try:
+        affinity = sorted(os.sched_getaffinity(0))
+    except (AttributeError, OSError, NotImplementedError):
+        affinity = None
+
     return {
         "platform": platform.platform(),
         "logical_cpus": os.cpu_count(),
         "physical_memory_bytes": _memory_bytes(),
         "accelerators": _visible_accelerators(),
+        "process_affinity": {
+            "source": "os.sched_getaffinity(0)",
+            "cpu_ids": affinity,
+            "logical_cpus": None if affinity is None else len(affinity),
+        },
     }
 
 
@@ -103,10 +113,7 @@ def _accelerator_requirement(spec: TrainingSpec) -> tuple[str, str]:
         return "none", "Training is pinned to CPU; a GPU is not requested."
 
     if spec.device == "auto":
-        return (
-            "preferred",
-            "Neural training prefers a visible GPU; device=auto falls back to CPU when the target exposes none.",
-        )
+        return "unknown", "Device selected by the algorithm; no explicit accelerator requirement."
 
     return "required", f"Training explicitly requires the {spec.device!r} device."
 
@@ -149,6 +156,8 @@ def _probe_configurations(
 
     if isinstance(spec, TrainingSpec):
         entries.append(("algorithm", spec.algorithm.name))
+    elif spec.evaluators is not None:
+        entries.extend(("evaluator", entry.name) for _, entry in spec.evaluators)
 
     probes: list[dict[str, Any]] = []
     findings: list[str] = []

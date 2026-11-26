@@ -60,9 +60,11 @@ class _ExpASpielPayoffOperator:
         strategies = []
 
         for average, masks in zip(averages, self._masks, strict=True):
-            strategy = average.reshape(-1, 9)
-            totals = strategy.sum(axis=1, keepdims=True)
-            np.divide(strategy, totals, out=strategy, where=totals != 0.0)
+            weights = average.reshape(-1, 9)
+            totals = weights.sum(axis=1, keepdims=True)
+            # Avoid overwriting the live CFR accumulator by normalizing into a new array.
+            strategy = np.empty_like(weights)
+            np.divide(weights, totals, out=strategy, where=totals != 0.0)
             empty = totals[:, 0] == 0.0
 
             if np.any(empty):

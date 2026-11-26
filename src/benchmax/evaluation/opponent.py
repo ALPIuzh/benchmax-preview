@@ -28,11 +28,12 @@ class OpponentSession(Protocol):
     name: str
     is_perfect: bool
 
-    def act(self, envs: Sequence[GameInstance], rngs: Sequence[Random]) -> list[Action]:
-        """Choose the move for the player to act in each environment.
+    def act(self, env: GameInstance, rows: Sequence[int], rngs: Sequence[Random]) -> list[Action]:
+        """Return one move for each row in ``rows``, in the same order.
 
-        Each environment has exactly one acting player. ``rngs`` belong to the
-        environments and break ties between equally good moves reproducibly.
+        Each of these rows has exactly one acting player. ``rngs[i]`` is the
+        random stream of the episode in ``rows[i]``. It breaks ties between
+        equally good moves the same way at any batch size.
         """
 
         ...
@@ -46,7 +47,9 @@ class OpponentSession(Protocol):
         """
         ...
 
-    def close(self) -> None: ...
+    def close(self) -> None:
+        """Release the opponent's engine or process. Called once when the evaluation ends."""
+        ...
 
 
 @runtime_checkable
@@ -95,6 +98,15 @@ class OpponentEvaluator:
         self.seed = validate_seed(seed)
 
     def evaluate(self, game: Game, policy_profile: PolicyProfile) -> dict[str, Any]:
+        """Play the profile against the opponent from each seat and report the match results.
+
+        Returns:
+            ``win_rates``, ``draw_rates`` and ``loss_rates`` for each seat the profile played, and the exact
+            ``game_value`` when a perfect opponent provides it.
+
+        Raises:
+            IncompatibleEvaluatorError: If the game is discounted, simultaneous, or not a two-player game.
+        """
         require_undiscounted(game, "OpponentEvaluator")
         if len(game.players) != 2 or game.is_simultaneous:
             raise IncompatibleEvaluatorError(
@@ -146,39 +158,33 @@ class OpponentEvaluator:
     def _play(self, game: Game, profile: PolicyProfile, session: OpponentSession, seat: Player) -> np.ndarray:
         """Return the policy's undiscounted return in each episode played from ``seat``."""
         returns = np.zeros(self.episodes)
+        opponent = next(player for player in game.players if player != seat)
         for start in range(0, self.episodes, self.batch_size):
-            indices = range(start, min(start + self.batch_size, self.episodes))
-            envs = [game.new_env() for _ in indices]
-            steps = [env.reset(seed=derive_seed(self.seed, "match", seat, "env", i)) for env, i in
-                     zip(envs, indices, strict=True)]
-            policy_rngs = [python_generator(derive_seed(self.seed, "match", seat, "policy", i)) for i in indices]
-            opponent_rngs = [python_generator(derive_seed(self.seed, "match", seat, "opponent", i)) for i in indices]
+            stop = min(start + self.batch_size, self.episodes)
+            indices = range(start, stop)
+            with contextlib.closing(game.new_env(batch_size=len(indices))) as env:
+                step = env.reset(seed=[derive_seed(self.seed, "match", seat, "env", i) for i in indices])
+                policy_rngs = [python_generator(derive_seed(self.seed, "match", seat, "policy", i)) for i in indices]
+                opponent_rngs = [python_generator(derive_seed(self.seed, "match", seat, "opponent", i)) for i in indices]
 
-            for _ in range(game.max_episode_steps):
-                active = [i for i, step in enumerate(steps) if not step.terminated]
-                if not active:
-                    break
+                for _ in range(game.max_episode_steps):
+                    active = ~step.terminated
+                    if not active.any():
+                        break
 
-                if any(steps[i].truncated for i in active):
-                    raise ValueError("OpponentEvaluator requires complete episodes; environment truncated")
+                    if np.any(active & step.truncated):
+                        raise ValueError("OpponentEvaluator requires complete episodes; environment truncated")
 
-                policy_rows = [i for i in active if steps[i].players_to_act == (seat,)]
-                opponent_rows = [i for i in active if steps[i].players_to_act != (seat,)]
+                    opponent_rows = np.flatnonzero(active & step.players_to_act[opponent])
+                    actions = sample_actions(game, profile, step, policy_rngs, players=(seat,), mask=active)
+                    if len(opponent_rows):
+                        moves = session.act(env, opponent_rows, [opponent_rngs[i] for i in opponent_rows])
+                        for row, move in zip(opponent_rows, moves, strict=True):
+                            actions[opponent][row] = move
 
-                actions: dict[int, Mapping[Player, Action]] = dict(zip(policy_rows, sample_actions(
-                    game, profile, [steps[i] for i in policy_rows], [policy_rngs[i] for i in policy_rows],
-                    players=(seat,),
-                ), strict=True))
-                moves = session.act(
-                    [envs[i] for i in opponent_rows], [opponent_rngs[i] for i in opponent_rows]
-                ) if opponent_rows else []
-                for i, move in zip(opponent_rows, moves, strict=True):
-                    actions[i] = {steps[i].players_to_act[0]: move}
+                    step = env.step(actions, mask=active)
+                    returns[start:stop] += np.where(active, step.rewards[seat], 0.0)
 
-                for i in active:
-                    steps[i] = envs[i].step(actions[i])
-                    returns[start + i] += steps[i].rewards[seat]
-
-            if any(not step.terminated for step in steps):
-                raise ValueError("OpponentEvaluator requires episodes to terminate within max_episode_steps")
+                if not step.terminated.all():
+                    raise ValueError("OpponentEvaluator requires episodes to terminate within max_episode_steps")
         return returns

@@ -5,17 +5,26 @@ from __future__ import annotations
 import contextlib
 import io
 import math
-from collections.abc import Mapping
-from itertools import chain
+from collections.abc import Mapping, Sequence
 from random import Random
 from typing import TYPE_CHECKING, Any, Self
+
+import numpy as np
 
 with contextlib.redirect_stdout(io.StringIO()):
     import pyspiel
 
 from benchmax.core import Game, GameInstance, GameTreeNode, TimeStep, _validate_joint_actions
-from benchmax.seeding import derive_seed, python_generator
-from benchmax.types import Action, Observation, Player, Rewards
+from benchmax.seeding import python_streams
+from benchmax.types import (
+    Action,
+    LegalActionMasks,
+    Observation,
+    Observations,
+    Player,
+    PlayerMasks,
+    Rewards,
+)
 
 if TYPE_CHECKING:
     from benchmax.evaluation import Evaluator
@@ -24,8 +33,8 @@ if TYPE_CHECKING:
 class OpenSpielGame(Game):
     """An OpenSpiel game exposed through the BenchMAX environment interface.
 
-    Chance events are resolved internally and each acting player observes an
-    immutable tuple of floats. Information-state tensors are preferred, but fully
+    Chance events are resolved internally and each acting player's observations
+    have a leading batch axis. Information-state tensors are preferred; fully
     observable games can instead use observation tensors, such as a board
     encoding. Partially observable games must provide information-state tensors
     to retain the player's visible history.
@@ -79,6 +88,7 @@ class OpenSpielGame(Game):
         is_fully_observable = game_type.information in (
             pyspiel.GameType.Information.PERFECT_INFORMATION, pyspiel.GameType.Information.ONE_SHOT,
         )
+        self._has_sampled_chance = game_type.chance_mode == pyspiel.GameType.ChanceMode.SAMPLED_STOCHASTIC
         self._uses_information_state = game_type.provides_information_state_tensor
 
         if self._uses_information_state:
@@ -106,12 +116,25 @@ class OpenSpielGame(Game):
             description=description, evaluator=evaluator
         )
 
-    def new_env(self) -> GameInstance:
-        """Create an independent environment with its own chance RNG."""
-        return _OpenSpielInstance(self)
+    def new_env(self, batch_size: int = 1) -> GameInstance:
+        """Create a batched environment with independent chance RNGs.
+
+        Sampled-chance games are rejected because the generic adapter cannot
+        seed OpenSpiel's hidden chance draws.
+        """
+        if self._has_sampled_chance:
+            raise NotImplementedError(f"{self.name!r} uses sampled chance, which BenchMAX cannot seed")
+
+        return _OpenSpielInstance(self, batch_size)
 
     def new_tree(self) -> GameTreeNode:
-        """Return an exact tree rooted at OpenSpiel's initial state."""
+        """Return an exact tree rooted at OpenSpiel's initial state.
+
+        Requires deterministic or enumerable chance outcomes and OpenSpiel
+        information-state strings. Sampled-chance games are rejected.
+        """
+        if self._has_sampled_chance:
+            raise NotImplementedError(f"{self.name!r} uses sampled chance, which cannot be enumerated in an exact tree")
 
         if not self.spiel_game.get_type().provides_information_state_string:
             raise NotImplementedError(f"{self.name!r} needs OpenSpiel information-state strings for exact traversal")
@@ -121,10 +144,14 @@ class OpenSpielGame(Game):
     def _encode_observation(self, state: pyspiel.State, player: Player) -> Observation:
         """Use the same player input for environments, policies and evaluation."""
 
-        if self._uses_information_state:
-            return tuple(state.information_state_tensor(player))
+        return tuple(self._observation_tensor(state, player))
 
-        return tuple(state.observation_tensor(player))
+    def _observation_tensor(self, state: pyspiel.State, player: Player) -> list[float]:
+        """Read OpenSpiel's values without intermediate tuples for array construction."""
+        if self._uses_information_state:
+            return state.information_state_tensor(player)
+
+        return state.observation_tensor(player)
 
     def _apply_actions(self, state: pyspiel.State, actions: Mapping[Player, Action]) -> None:
         if state.is_simultaneous_node():
@@ -134,103 +161,147 @@ class OpenSpielGame(Game):
 
 
 class _OpenSpielInstance(GameInstance):
-    """Mutable state for one independently seeded OpenSpiel environment."""
+    """Batched OpenSpiel state, with the provider loop kept private."""
 
     game: OpenSpielGame
 
-    def __init__(self, game: OpenSpielGame) -> None:
-        super().__init__(game)
-        self._state: pyspiel.State | None = None
-        self._rng: Random | None = None
+    def __init__(self, game: OpenSpielGame, batch_size: int) -> None:
+        super().__init__(game, batch_size)
+        self._states: list[pyspiel.State | None] = [None] * batch_size
+        self._rngs: tuple[Random, ...] | None = None
+        self._action_columns = {
+            player: {action: column for column, action in enumerate(game.action_spaces[player])}
+            for player in game.players
+        }
 
-    def reset(self, seed: int | None = None) -> TimeStep:
+    def reset(
+        self, seed: int | Sequence[int] | np.ndarray | None = None, *, mask: np.ndarray | None = None
+    ) -> TimeStep:
+        rows = self._row_mask(mask)
         if seed is not None:
-            self._rng = python_generator(derive_seed(seed, "openspiel-environment", 0))
+            streams = python_streams(seed, "openspiel-environment", self.batch_size)
+            self._rngs = self._reseed_streams(self._rngs, streams, rows)
 
-        if self._rng is None:
+        if self._rngs is None:
             raise RuntimeError("the first reset requires an explicit seed")
 
-        self._state = self.game.spiel_game.new_initial_state()
-        self._advance_chance_nodes()
-        return self._time_step({player: 0.0 for player in self.game.players})
+        for row in np.flatnonzero(rows):
+            self._states[row] = self.game.spiel_game.new_initial_state()
+            self._advance_chance_nodes(row)
 
-    def state(self) -> Observation:
-        if self._state is None:
+        return self._time_step(self._zero_rewards())
+
+    def state(self) -> np.ndarray:
+        if any(state is None for state in self._states):
             raise RuntimeError("reset must be called before state")
 
-        return tuple(chain.from_iterable(
-            self.game._encode_observation(self._state, player) for player in self.game.players
-        ))
+        return np.asarray([
+            [self.game._observation_tensor(state, player) for player in self.game.players]
+            for state in self._states
+        ], dtype=float).reshape(self.batch_size, -1)
 
-    def spiel_state(self) -> pyspiel.State:
-        """Return a copy of the current OpenSpiel state, for solvers that read full positions."""
-        if self._state is None:
+    def spiel_state(self, row: int = 0) -> pyspiel.State:
+        """Return a copy of one row's OpenSpiel state, for solvers that read full positions."""
+        state = self._states[row]
+        if state is None:
             raise RuntimeError("reset must be called before spiel_state")
 
-        return self._state.clone()
+        return state.clone()
 
-    def step(self, actions: Mapping[Player, Action]) -> TimeStep:
-        if self._state is None:
-            raise RuntimeError("reset must be called before step")
+    def step(self, actions: Mapping[Player, np.ndarray], *, mask: np.ndarray | None = None) -> TimeStep:
+        rows = self._row_mask(mask)
+        normalized = self._action_batches(actions)
 
-        if self._state.is_terminal():
-            raise RuntimeError("the episode has terminated")
+        rewards = self._zero_rewards()
 
-        _validate_joint_actions(actions, {player: self._legal_actions(player) for player in self._players_to_act()})
+        moves = []
+        for row in np.flatnonzero(rows):
+            state = self._states[row]
+            if state is None:
+                raise RuntimeError("reset must be called before step")
 
-        previous_returns = self._state.returns()
-        self.game._apply_actions(self._state, actions)
-        self._advance_chance_nodes()
-        # One exposed transition can include several chance actions. Return
-        # their combined reward without counting earlier rewards again.
-        values = self._state.returns()
-        rewards = {
-            player_id: float(values[player_id] - previous_returns[player_id])
-            for player_id in self.game.players
-        }
+            if state.is_terminal():
+                raise RuntimeError("the episode has terminated")
+
+            legal = {player: self._legal_actions(state, player) for player in self._players_to_act(state)}
+            row_actions = {player: int(normalized[player][row]) for player in legal}
+            _validate_joint_actions(row_actions, legal)
+            moves.append((row, state, row_actions))
+
+        for row, state, row_actions in moves:
+            previous_returns = state.returns()
+            self.game._apply_actions(state, row_actions)
+            self._advance_chance_nodes(row)
+            # Include rewards across chance actions, without counting earlier transitions again.
+            values = state.returns()
+
+            for player_id in self.game.players:
+                rewards[player_id][row] = float(values[player_id] - previous_returns[player_id])
+
         return self._time_step(rewards)
 
-    def _players_to_act(self) -> tuple[Player, ...]:
-        if self._state is None or self._state.is_terminal():
+    def _players_to_act(self, state: pyspiel.State) -> tuple[Player, ...]:
+        if state.is_terminal():
             return ()
 
-        if self._state.is_simultaneous_node():
+        if state.is_simultaneous_node():
             return self.game.players
 
-        return (int(self._state.current_player()),)
+        return (int(state.current_player()),)
 
-    def _legal_actions(self, player: Player) -> tuple[Action, ...]:
-        assert self._state is not None
-        return tuple(int(action) for action in self._state.legal_actions(player))
+    def _legal_actions(self, state: pyspiel.State, player: Player) -> tuple[Action, ...]:
+        return tuple(int(action) for action in state.legal_actions(player))
 
-    def _advance_chance_nodes(self) -> None:
+    def _advance_chance_nodes(self, row: int) -> None:
         """Sample through any chance nodes, so they are never exposed."""
-        assert self._state is not None
+        state = self._states[row]
+        assert state is not None
 
-        while self._state.is_chance_node():
-            outcomes = self._state.chance_outcomes()
-            assert self._rng is not None
-            action = self._rng.choices(
-                [int(action) for action, _ in outcomes], weights=[float(probability) for _, probability in outcomes],
-                k=1
+        while state.is_chance_node():
+            outcomes = state.chance_outcomes()
+            assert self._rngs is not None
+            action = self._rngs[row].choices(
+                [int(action) for action, _ in outcomes],
+                weights=[float(probability) for _, probability in outcomes],
+                k=1,
             )[0]
-            self._state.apply_action(action)
+            state.apply_action(action)
 
     def _time_step(self, rewards: Rewards) -> TimeStep:
-        assert self._state is not None
-        players_to_act = self._players_to_act()
+        observations: Observations = {
+            player: np.zeros((self.batch_size, *self.game.observation_spaces[player]), dtype=float)
+            for player in self.game.players
+        }
+        players_to_act: PlayerMasks = {player: np.zeros(self.batch_size, dtype=bool) for player in self.game.players}
+        legal_action_masks: LegalActionMasks = {
+            player: np.zeros((self.batch_size, len(self.game.action_spaces[player])), dtype=bool)
+            for player in self.game.players
+        }
+        terminated = np.zeros(self.batch_size, dtype=bool)
+
+        for row, state in enumerate(self._states):
+            if state is None:
+                continue
+
+            terminated[row] = bool(state.is_terminal())
+            if terminated[row]:
+                continue
+
+            for player in self._players_to_act(state):
+                players_to_act[player][row] = True
+                observations[player][row] = self.game._observation_tensor(state, player)
+                columns = self._action_columns[player]
+
+                for action in self._legal_actions(state, player):
+                    legal_action_masks[player][row, columns[action]] = True
+
         return TimeStep(
-            observations={
-                player: self.game._encode_observation(self._state, player)
-                for player in players_to_act
-            },
+            observations=observations,
             rewards=rewards,
             players_to_act=players_to_act,
-            legal_actions={
-                player: self._legal_actions(player) for player in players_to_act
-            },
-            terminated=bool(self._state.is_terminal()),
-            truncated=False,
+            legal_action_masks=legal_action_masks,
+            terminated=terminated,
+            truncated=np.zeros(self.batch_size, dtype=bool),
             info={},
         )
 
@@ -242,7 +313,7 @@ class _OpenSpielTreeNode(GameTreeNode):
         self._game = game
         self._state = state
 
-    def returns(self) -> Rewards | None:
+    def returns(self) -> dict[Player, float] | None:
         if not self._state.is_terminal():
             return None
 

@@ -56,3 +56,7 @@ class _Service:
             workload=workload, target="local", budget_seconds=45.0, duration_seconds=0.1,
             requirements={"host_memory": "ordinary"}, estimates={}, machine={"accelerators": []}, findings=()
         )
+
+
+def evaluation():
+    return EvaluationSpec.create(game="rock_paper_scissors", policy=_ArtifactMetadata("/policy/manifest.json", "0" * 64))

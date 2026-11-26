@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from benchmax.arrays import normalized_numpy_probabilities
 from benchmax.evaluation._base import IncompatibleEvaluatorError, require_undiscounted
 from benchmax.evaluation.metrics import deviation_metrics, zero_sum_deviation_metrics
 from benchmax.games.matrix.game import MatrixGame, TwoPlayerZeroSumMatrixGame
@@ -79,6 +80,7 @@ def _query_policy(game: MatrixGame, policy_profile: PolicyProfile) -> dict[Playe
     for player in game.players:
         action_space = game.action_spaces[player]
         legal_action_mask: np.ndarray = np.ones((1, len(action_space)), dtype=bool)
-        policies[player] = policy_profile(player, observations, action_space, legal_action_mask)[0]
+        probabilities = policy_profile(player, observations, action_space, legal_action_mask)
+        policies[player] = normalized_numpy_probabilities(probabilities)[0]
 
     return policies

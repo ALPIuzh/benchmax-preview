@@ -4,7 +4,7 @@ _params_:
   numdice: 2
   dice_sides: 5
   bidding_rule: reset-face
-_fixed_params_: [numdice, dice_sides]
+_fixed_params_: [numdice, dice_sides, bidding_rule]
 evaluator:
   _use_: exp_a_spiel
   traverser: Ld2d5fEvaluator
